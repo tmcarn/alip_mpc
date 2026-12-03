@@ -189,22 +189,57 @@ They can't push the box sideways. So the box is steered like a car:
    e_goal  = ψ_box − ψ_goal
    e_ψ     = b e_steer + (1 − b) e_goal,     b = clip(distance / r_blend, 0, 1)
    ```
-2. **Spring-damper on the box.** Pretend the box is attached to its goal by a spring and
-   damper. This gives the force and turning effect the box needs. Limit the box speed
-   (e.g. 0.15 m/s) and acceleration so it starts and stops smoothly:
+2. **Object-level impedance (spring-damper on the box).** Pretend the box is tied to its
+   subgoal by a virtual spring and damper (Wimböck et al., *Comparison of object-level grasp
+   controllers*, IJRR 2012). The spring pulls harder the further the box is from the
+   subgoal, and the damper resists box motion so it doesn't overshoot. Their sum is the
+   **wrench** (force + turning moment) the box should feel. The box pose is planar,
+   `x_b = (x, y, ψ)`, so the wrench is `w = (F_x, F_y, M_z)`:
    ```
-   v_des = clip(K_v · (distance to go along d), 0, v_max)       (can only push: never negative)
-   F     = μ m g + m a_des + D_v (v_des − v)
-   M_z   = −K_ψ e_ψ − D_ψ ω_z
+   w_des = K_b (x_sg − x_b) − D_b ẋ_b + w_fr          K_b, D_b: 3×3, usually diagonal
    ```
-3. **Split between the hands.** Choose how hard each hand pushes so the total matches the
-   forward force and the turning effect, while each hand keeps a small minimum force so it
-   stays on the box. With `m_h = [(c_h − p_box) × d_h]_z` the turning effect per newton of hand `h`:
+   - **Spring `K_b (x_sg − x_b)`:** "how far away is it?" One stiffness for position (N/m)
+     and one for heading (N·m/rad). For the heading row, use the blended error `e_ψ` from
+     step 1 instead of `ψ_sg − ψ`, so the box first turns toward the goal and only lines up
+     with the goal heading near the end. Clip the position error (e.g. to 0.1 m) so a
+     far-away subgoal doesn't produce a huge force and the box speed stays bounded.
+   - **Damper `−D_b ẋ_b`:** "how fast is it moving?" It brakes the box. Without it the box
+     would oscillate around the subgoal (in practice, slide past it).
+   - **Friction feed-forward `w_fr`:** the floor friction (`μ m g ≈ 39 N` with the current
+     box) is much bigger than the spring force for small errors. Without help, the box would
+     stop short of the goal, wherever the spring force drops below static friction. So add
+     the expected friction `μ̂ m̂ g` along the direction the box should move. The
+     estimates `μ̂, m̂` don't have to be exact; the spring corrects what's left.
+   - **Damping comes from the inertia, not from tuning.** Choose `K_b` and a damping ratio
+     `ξ` (1 = critically damped, ~0.7 = slightly faster with little overshoot). Then compute
+     the damping that gives that ratio for the mass the spring actually moves:
+     ```
+     D_b = 𝒟{ M_b + M_h^b, K_b, ξ }                      (paper's Eq. 9)
+     diagonal case:  D_b,i = 2 ξ sqrt( K_b,i · M_i )      (e.g. K = 40 N/m, M = 8 kg, ξ = 1 → D ≈ 36 N·s/m)
+     ```
+     `M_b = diag(m_b, m_b, I_z)` is the box inertia (`I_z = ⅔ m_b a² ≈ 3 kg·m²` for the
+     current cube). `M_h^b` is the inertia of the arms (and robot) pressed against the box,
+     seen from the box: while the hands are in contact, the box can't accelerate without
+     also accelerating them. It can be computed from the operational-space inertia at
+     each hand, `Λ_h = (J_h M⁻¹ J_hᵀ)⁻¹`, mapped through the grasp matrix. The paper's
+     experiments found this hand–object inertia is not negligible. **First version:** use
+     `M_b` alone, then add `M_h^b` if the box pushes overshoot or ring.
+     `𝒟{M, K, ξ}` is the general (matrix) version: it finds the directions where `M` and
+     `K` decouple (a generalized eigenproblem) and gives each of them the damping ratio `ξ`.
+     Because the gains come from `K` and `ξ`, changing the stiffness doesn't require
+     re-tuning the damping.
+3. **Split between the hands (grasp matrix).** The grasp matrix `G` maps hand forces to the
+   box wrench: `w = G f`, with the turning part coming from each contact's lever arm
+   `r_h = c_h − p_box`. Choose how hard each hand pushes so that `G f` matches `w_des`, while
+   each hand keeps a small minimum force so it stays on the box. With both hands on one face
+   only the push direction and the turning moment can be produced (the sideways part of
+   `w_des` is dropped). With `m_h = [r_h × d_h]_z`, the turning effect per newton of hand `h`:
    ```
    f_r + f_l = F
    m_r f_r + m_l f_l = M_z
    f_min ≤ f_h ≤ f_max        (solve as a tiny QP when a limit is hit)
    ```
+   For symmetric hands `s` apart: `f_r = F/2 + M_z/s`, `f_l = F/2 − M_z/s`.
 4. **Robot follows the box.** Keep the torso a fixed distance behind the hands, facing the box.
    The walking command is the speed of the hands plus a correction, turned into the robot's frame:
    ```
@@ -212,12 +247,23 @@ They can't push the box sideways. So the box is steered like a car:
    cmd_lin_vel = R_torsoᵀ [ v_contact + K_p (p_torso,des − p_torso) ]
    cmd_yaw_rate = ω_box + K_ψ,base (ψ_face − ψ_torso)
    ```
-5. **Send the results on.** The hand forces go to the hand force loop, the WBC and the MPC.
+5. **Hands apply the forces (replace the depth PI loop).** The current depth admittance
+   (a PI loop on the measured contact force) tracks noisily. Plan: replace it with hand
+   impedance, as in the paper. Each hand becomes a soft spring `K_c` aimed a fixed depth
+   behind the face, and the planned force is applied as feed-forward. Nothing is fed back
+   from the force sensor:
+   ```
+   depth_h = f_h / K_c                   (no PI, no measured force in the loop)
+   WBC hand task: lower stiffness K_c;  f_h already enters the WBC dynamics as a known force
+   ```
+   The measured force is then only used to detect contact. A spring also behaves well when
+   contact is lost or not made yet, which a force loop doesn't.
+6. **Send the results on.** The hand forces go to the hand controllers, the WBC and the MPC.
    The walking commands go to the MPC and the heading planners.
 
 Test in this order: straight push → goal off to the side (steering) → change of final heading.
 
-A first draft (`BoxPoseController` in `push.py`) exists but does not work yet.
+Not started in code yet: `push.py` only has the open-loop `PushForceController`.
 
 Things to keep in mind:
 - The hands must be able to reach: shoulders are at about 1.8 m high and the arm is 0.84 m
@@ -260,7 +306,8 @@ Found while writing the technical notes (`docs/technical_notes.tex`):
   velocity in the world frame, Pinocchio expects the base frame; it is now rotated: `v_base = R_baseᵀ v_world`
 
 ## TODO
-- Box pose controller (above)
+- Box pose controller (above): object-level impedance → grasp-matrix force split → hand impedance
+  (replacing the depth PI loop)
 - Detect touchdown from joint torques instead of foot height (works on uneven ground)
 
 ## Residual RL (future)
