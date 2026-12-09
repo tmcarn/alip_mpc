@@ -9,10 +9,11 @@ from swingtraj import SwingTrajectory
 from torsotraj import TorsoYawTrajectory, Rz, yaw_from_R
 
 from alip_mpc import ALIP_MPC
-from wbc import WholeBodyController, WBCReference
+from wbc import WholeBodyController, WBCReference, WBCInfeasible
 
 from intention import BoxGeometry, HANDS, quat_wxyz_to_R
 from push import PushForceController
+from object_impedence import ObjectImpedance, GraspForceDistribution
 
 from debug_viz import DebugVisualizer
 from logger import Logger
@@ -44,8 +45,15 @@ class WalkingController:
         self.swing_planner:SwingTrajectory = swing_planner
         self.torso_yaw_planner:TorsoYawTrajectory = torso_yaw_planner
 
+        self.object_impedance = ObjectImpedance()
+        self.grasp = GraspForceDistribution()   # w_des -> push force per hand (grasp map, push-only)
+
         self.cmd_lin_vel = np.array([0.5, 0.0])  # [forward, lateral] command velocity, body (stance foot) frame
         self.cmd_yaw_rate = 0.0  # yaw rate command (rad/s)
+
+        # Robot follows the box heading: cmd_yaw_rate is recomputed at each touchdown
+        self.follow_box = True
+        self.follow_e_head = 0.0  # push direction - robot heading (rad), kept for logging
 
         self.final_swing_target = None
         self.swing_target = None
@@ -63,6 +71,17 @@ class WalkingController:
         # box state, updated every tick with set_box_state()
         self.box_pos, self.box_R = None, None
         self.box_vel, self.box_omega = np.zeros(3), np.zeros(3)
+        self.box_yaw = 0.0
+        self.box_pose2d, self.box_vel2d = np.zeros(3), np.zeros(3)
+
+        # Object impedance: subgoal (x, y, yaw) and desired wrench on the box (Fx, Fy, Mz), world frame.
+        # With use_grasp_forces, its grasp-map split per hand is the planned hand force (depth loop,
+        # WBC, MPC); False goes back to the open-loop equal split F_des/2.
+        self.use_grasp_forces = True
+        self.box_subgoal = None
+        self.box_vel_subgoal = np.zeros(3)
+        self.w_des = np.zeros(3)
+        self.hand_f_imp = np.zeros(len(HANDS))   # push force per hand from the grasp map (N), HANDS order
 
     def set_hand_contacts(self, points_obj, normals_obj):
         '''Contact points and outward normals (each (2, 3), HANDS order) in the box frame.'''
@@ -73,12 +92,95 @@ class WalkingController:
         '''Box pose and velocity, world frame (omega in world frame too).'''
         self.box_pos, self.box_R, self.box_vel, self.box_omega = pos, R, vel, omega
 
+    def update_box_state(self, env:BipedEnv):
+        box_pos, box_quat, box_vel, box_omega_local = env.get_box_state()
+        box_R = quat_wxyz_to_R(box_quat)
+        # MuJoCo free joint: linear vel is world frame, angular vel is LOCAL (box) frame
+        self.box_pos, self.box_R, self.box_vel, self.box_omega = box_pos, box_R, box_vel, box_R @ box_omega_local
+
+        # planar state for the object impedance: (x, y, yaw) and (vx, vy, yaw rate), world frame
+        self.box_yaw = yaw_from_R(box_R)   # atan2(R[1,0], R[0,0])
+        self.box_pose2d = np.array([box_pos[0], box_pos[1], self.box_yaw])
+        self.box_vel2d = np.array([box_vel[0], box_vel[1], self.box_omega[2]])
+        return box_pos, box_R
+
+    def compute_box_wrench(self):
+        '''
+        Object-level impedance: desired planar wrench on the box, world frame,
+        w_des = -K (x_b - x_sg) - D (xd_b - xd_sg) + w_fric.  Call after update_box_state().
+        '''
+        x_err = self.box_pose2d - self.box_subgoal                 # box - subgoal
+        # heading row: steer the push direction at the subgoal far away, goal yaw close in
+        push_dir = self.push_direction()   # into the pushed face, world xy
+        x_err[2] = self.object_impedance.blended_heading_error(self.box_pose2d, self.box_subgoal, push_dir)
+        xd_err = self.box_vel2d - self.box_vel_subgoal
+        w_fric = self.object_impedance.compute_friction_wrench(self.box_vel2d, x_err, BOX_MU_EST)
+        self.w_des = self.object_impedance.compute_desired_wrench(x_err, xd_err, w_fric)
+        return self.w_des
+
+    def push_direction(self):
+        '''Push direction d in the world xy plane: mean inward normal of the pushed face (= -n).'''
+        return -np.mean(self.hand_normals_obj @ self.box_R.T, axis=0)[:2]
+
+    def compute_follow_command(self):
+        '''
+        Robot follows the box heading. Called once per step, at touchdown, before the swing and
+        torso planners are reset (they advance the heading by cmd_yaw_rate * T_s):
+            e_head       = wrap(angle(d) - psi_robot)       psi_robot = last landing heading
+            cmd_yaw_rate = clip(omega_box + K_h e_head, +-max)
+        omega_box is the feed-forward (turn with the box); K_h e_head removes the misalignment.
+        psi_robot is the planner's landing heading, not the torso yaw (which sways with the gait).
+        '''
+        if not self.follow_box or self.box_R is None or self.hand_normals_obj is None:
+            return self.cmd_yaw_rate
+        d = self.push_direction()
+        psi_face = np.arctan2(d[1], d[0])
+        psi_robot = self.swing_planner.target_yaw
+        self.follow_e_head = float(np.arctan2(np.sin(psi_face - psi_robot), np.cos(psi_face - psi_robot)))
+        rate = self.box_omega[2] + FOLLOW_K_HEADING * self.follow_e_head
+        self.cmd_yaw_rate = float(np.clip(rate, -FOLLOW_YAW_RATE_MAX, FOLLOW_YAW_RATE_MAX))
+        return self.cmd_yaw_rate
+
+    def compute_hand_forces(self, active=None):
+        '''
+        Split w_des over the hands with the grasp map (push-only, HAND_F_MIN..HAND_F_MAX per hand).
+        Call after compute_box_wrench(). Returns the push force magnitude per hand (HANDS order).
+        active: hands allowed to push; None = all (what they WOULD push if on the box).
+        '''
+        r = self.hand_contacts_obj @ self.box_R.T    # box center -> contact, world frame
+        n = self.hand_normals_obj @ self.box_R.T     # outward normals, world frame
+        self.hand_f_imp = self.grasp.distribute(self.w_des, r, n, active)
+        return self.hand_f_imp
+
+    def box_wrench_from_hand_forces(self, forces_on_robot):
+        '''
+        Planar wrench (Fx, Fy, Mz) on the box about its center from hand forces ON THE ROBOT
+        ({hand: (3,) or None}, world frame): the box feels the reaction -f at each contact point.
+        '''
+        w = np.zeros(3)
+        for i, h in enumerate(HANDS):
+            f_robot = forces_on_robot.get(h)
+            if f_robot is None:
+                continue
+            f_box = -np.asarray(f_robot)
+            r = self.box_R @ self.hand_contacts_obj[i]   # box center -> contact, world frame
+            w += np.array([f_box[0], f_box[1], r[0] * f_box[1] - r[1] * f_box[0]])
+        return w
+
     def hand_normals_world(self):
         '''{hand: outward box face normal at its contact (3,), world frame}.'''
         return {h: self.box_R @ self.hand_normals_obj[i] for i, h in enumerate(HANDS)}
 
     def update_push_force(self, f_meas):
-        '''Track the planned push force: adjust each hand's depth from its measured contact force.'''
+        '''
+        Track the planned push force: adjust each hand's depth from its measured contact force.
+        With use_grasp_forces, the per-hand set-point is the grasp-map split of w_des
+        (call compute_hand_forces() first); otherwise the open-loop equal split F_des/2.
+        '''
+        if self.use_grasp_forces:
+            self.push.set_hand_forces({h: self.hand_f_imp[i] for i, h in enumerate(HANDS)})
+        else:
+            self.push.set_hand_forces(None)
         self.push.update(f_meas, self.hand_normals_world())
 
     def get_planned_hand_forces(self):
@@ -118,7 +220,6 @@ class WalkingController:
             vel = self.box_vel + np.cross(self.box_omega, r) if self.hand_vel_ff else None
             refs[hand] = (pos, vel)
         return refs
-
 
     def get_ALIP_state(self, q, dq):
         '''
@@ -193,6 +294,11 @@ class WalkingController:
             # the foot that was swinging has landed -> becomes new stance foot and vice versa
             self.stance_foot, self.swing_foot = self.swing_foot, self.stance_foot
 
+            # latch the new stance foot's heading at touchdown: hold it level at that yaw
+            self.stance_foot_rot_target = Rz(yaw_from_R(self.get_foot_rot(self.stance_foot)))
+
+            # robot follows the box heading: yaw rate for this step (used by the planner resets below)
+            self.compute_follow_command()
 
             # Only on impact, calculate next footstep location
             x = self.get_ALIP_state(q, dq)
@@ -232,8 +338,6 @@ class WalkingController:
         self.torso_yaw_target = self.torso_yaw_planner.get_target(t_phase)
         self.torso_yaw_vel_target = self.torso_yaw_planner.get_velocity(t_phase)
 
-        # print("Swing Foot Target:", self.swing_target)
-
         # Caluclate tau, based on swing foot and swing target
         # --- WBC ---
         hand_ref = self.get_hand_reference()  # hands on the box contact points, moving with the box
@@ -243,6 +347,7 @@ class WalkingController:
             swing_vel=self.swing_vel_target,
             swing_rot=self.swing_foot_rot_target,
             swing_omega=self.swing_foot_ang_vel_target,
+            stance_rot=self.stance_foot_rot_target,   # stance_omega defaults to zero
             torso_rot=self.torso_yaw_target,
             torso_omega=self.torso_yaw_vel_target,
             right_hand_pos=hand_ref["right_hand"][0],
@@ -278,22 +383,16 @@ def run():
     mpc = ALIP_MPC(T_s, H=H, dt_control=dt)
     swing = SwingTrajectory(clearance=0.1)
     torso_yaw = TorsoYawTrajectory(yaw_init=0.0)
+    
     # Arm posture to hold: the arm entries of q_ref (= ARM_SETPOINTS, set above)
     wbc = WholeBodyController(pin_model, pin_data, tau_limits=env.tau_limits, q_ref=q)
 
     controller = WalkingController(pin_model, pin_data, dt, mpc, wbc, swing, torso_yaw)
 
-    def update_box_state():
-        box_pos, box_quat, box_vel, box_omega_local = env.get_box_state()
-        box_R = quat_wxyz_to_R(box_quat)
-        # MuJoCo free joint: linear vel is world frame, angular vel is LOCAL (box) frame
-        controller.set_box_state(box_pos, box_R, box_vel, box_R @ box_omega_local)
-        return box_pos, box_R
-
     # Pick the hand contacts once: both hands on the face opposite the push direction,
     # symmetric about the push line through the box center (box frame, so they move with it)
     box_geom = BoxGeometry.from_mujoco(env.mj_model, "box_geom")
-    box_pos, box_R = update_box_state()
+    box_pos, box_R = controller.update_box_state(env)
     push_dir = np.array([1.0, 0.0])          # world push direction (x)
     pts, nrm, centered = box_geom.hand_push_points(push_dir, box_pos, box_R,
                                                    push_height=0.9, hand_spacing=0.5)
@@ -308,10 +407,14 @@ def run():
     LOG_PATH = "logs/run.npz"   # plot with: python plot_log.py logs/run.npz
     LOG_EVERY = 10              # log every N ticks (10 ms)
 
-    # Box goal, only used to log the tracking error (nothing tracks it yet)
-    BOX_GOAL_XY = box_pos[:2] + np.array([1.5, 0.0])
-    BOX_GOAL_YAW = 0.0
-    BOX_V_DES = 0.0             # desired box speed along the push (m/s), for the velocity error
+    # Box subgoal for the object impedance. w_des is logged only (the hands still push open loop).
+    box_pos_subgoal = np.array([6.0, 0.0, 0.0])  # world frame, (x, y, yaw); box starts at x = 1.2
+    box_vel_subgoal = np.array([0.0, 0.0, 0.0])  # world frame, (dx, dy, omega)
+    controller.box_subgoal = box_pos_subgoal
+    controller.box_vel_subgoal = box_vel_subgoal
+    # BOX_GOAL_XY = box_pos[:2] + np.array([1.5, 0.0])
+    # BOX_GOAL_YAW = 0.0
+    # BOX_V_DES = 0.0             # desired box speed along the push (m/s), for the velocity error
 
     RECORD = True               # save logs/run_sagittal.mp4 and logs/run_top_down.mp4 (sim-time 30 fps)
     if RECORD:
@@ -322,11 +425,14 @@ def run():
             q, dq = env.get_joint_state()
             pin.computeAllTerms(pin_model, pin_data, q, dq)
             pin.updateFramePlacements(pin_model, pin_data)
-            update_box_state()
+
+            controller.update_box_state(env)
+            controller.compute_box_wrench()   # object impedance w_des
+            controller.compute_hand_forces()  # grasp-map split of w_des per hand
 
             # measured contact force: only used to track the planned push force (not for planning)
             f_hand = env.get_hand_contact_forces()  # force ON the robot, world frame
-            controller.update_push_force(f_hand)
+            controller.update_push_force(f_hand)    # set-point = grasp-map forces (use_grasp_forces)
 
             tau = controller.compute_action(q, dq)
             env.step(tau)
@@ -338,11 +444,12 @@ def run():
                 f_plan = controller.get_planned_hand_forces()
                 n_w = controller.hand_normals_world()
                 b_pos, b_R = controller.box_pos, controller.box_R
-                b_yaw = yaw_from_R(b_R)
-                pos_err = BOX_GOAL_XY - b_pos[:2]
-                yaw_err = np.arctan2(np.sin(BOX_GOAL_YAW - b_yaw), np.cos(BOX_GOAL_YAW - b_yaw))
+                b_yaw = controller.box_yaw
+                pos_err = box_pos_subgoal[:2] - b_pos[:2]
+                yaw_err = np.arctan2(np.sin(box_pos_subgoal[2] - b_yaw), np.cos(box_pos_subgoal[2] - b_yaw))
                 push_dir_w = -n_w["right_hand"][:2]        # into the face = push direction
                 v_along = float(controller.box_vel[:2] @ push_dir_w)
+                imp = controller.object_impedance
                 lam = getattr(wbc, "lambda_contact", np.full(3, np.nan))
                 logger.log(
                     i * dt,
@@ -354,8 +461,10 @@ def run():
                     hand_force_left=f_hand["left_hand"],
                     hand_fn_right=float(f_hand["right_hand"] @ n_w["right_hand"]),  # normal (push) part
                     hand_fn_left=float(f_hand["left_hand"] @ n_w["left_hand"]),
-                    hand_fn_planned_right=controller.push.F_des_hand if f_plan["right_hand"] is not None else 0.0,
-                    hand_fn_planned_left=controller.push.F_des_hand if f_plan["left_hand"] is not None else 0.0,
+                    # planned (applied) normal force per hand: the set-point while engaged, else 0
+                    hand_fn_planned_right=controller.push.F_set["right_hand"] if f_plan["right_hand"] is not None else 0.0,
+                    hand_fn_planned_left=controller.push.F_set["left_hand"] if f_plan["left_hand"] is not None else 0.0,
+                    hand_fn_openloop=controller.push.F_des_hand,   # open-loop equal split, for comparison
                     box_pos=b_pos.copy(),
                     box_yaw=b_yaw,
                     box_vel=controller.box_vel.copy(),
@@ -363,7 +472,28 @@ def run():
                     box_pos_err=pos_err,                    # goal - box, world xy
                     box_pos_err_norm=float(np.linalg.norm(pos_err)),
                     box_yaw_err=yaw_err,
-                    box_vel_err=BOX_V_DES - v_along,
+                    box_vel_err=float(box_vel_subgoal[:2] @ push_dir_w) - v_along,
+                    # object impedance (Fx, Fy, Mz on the box, world frame)
+                    box_w_des=controller.w_des.copy(),
+                    box_w_spring=imp.w_spring.copy(),
+                    box_w_damper=imp.w_damper.copy(),
+                    box_w_fric=imp.w_fric.copy(),
+                    # steering blend (rad): e_psi = b e_steer + (1 - b) e_goal
+                    box_e_steer=imp.e_steer,
+                    box_e_goal=imp.e_goal,
+                    box_e_psi=imp.e_psi,
+                    box_blend=imp.blend,
+                    # robot follows the box heading
+                    follow_e_head=controller.follow_e_head,
+                    cmd_yaw_rate=controller.cmd_yaw_rate,
+                    robot_heading=controller.swing_planner.target_yaw,
+                    box_w_planned=controller.box_wrench_from_hand_forces(f_plan),  # planned forces, engaged hands only
+                    box_w_meas=controller.box_wrench_from_hand_forces(f_hand),     # measured at the hands
+                    use_grasp_forces=float(controller.use_grasp_forces),
+                    # grasp-map force distribution of w_des (push force per hand, HANDS order)
+                    hand_f_imp=controller.hand_f_imp.copy(),
+                    box_w_grasp=controller.grasp.w_achieved.copy(),   # G f: what those forces would produce
+                    grasp_saturated=float(controller.grasp.saturated),
                 )
 
             # --- push force tracking: planned vs measured normal force per hand ---
@@ -380,7 +510,7 @@ def run():
                     gap[h] = float((p_hand - c_w) @ n_w[h])
                     miss[h] = float(np.linalg.norm(hand_ref[h][0] - p_hand))            # distance to target
                 torso_x = pin_data.oMf[controller.torso_id].translation[0]
-                print(f"t={i*dt:5.2f}  F_des/hand={p.F_des_hand:4.1f} N"
+                print(f"t={i*dt:5.2f}  F_set r/l={p.F_set['right_hand']:4.1f}/{p.F_set['left_hand']:4.1f} N"
                       f"  Fn r/l={p.F_n_meas['right_hand']:5.1f}/{p.F_n_meas['left_hand']:5.1f} N"
                       f"  depth r/l={p.depth['right_hand']*100:4.1f}/{p.depth['left_hand']*100:4.1f} cm"
                       f"  gap r/l={gap['right_hand']*100:+5.1f}/{gap['left_hand']*100:+5.1f} cm"
@@ -404,6 +534,8 @@ def run():
             time.sleep(dt*1)
     except KeyboardInterrupt:
         pass
+    except WBCInfeasible as e:
+        print(f"t={i*dt:5.2f}  {e} — ending run")
     finally:
         import os
         os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)

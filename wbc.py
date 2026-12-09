@@ -8,6 +8,10 @@ from constants import *
 from dataclasses import dataclass, field
 
 
+class WBCInfeasible(RuntimeError):
+    '''Raised when the WBC QP has no solution; the run loop catches it and ends the run.'''
+
+
 @dataclass
 class WBCReference:
     '''Per-tick task-space references for the WBC (world frame).'''
@@ -15,7 +19,9 @@ class WBCReference:
     swing_pos: np.ndarray                                                 # (3,)
     swing_vel: np.ndarray = field(default_factory=lambda: np.zeros(3))    # (3,)
     swing_rot: np.ndarray = field(default_factory=lambda: np.eye(3))      # (3,3)
+    stance_rot: np.ndarray = field(default_factory=lambda: np.eye(3))      # (3,3)
     swing_omega: np.ndarray = field(default_factory=lambda: np.zeros(3))  # (3,)
+    stance_omega: np.ndarray = field(default_factory=lambda: np.zeros(3))  # (3,)
     torso_rot: np.ndarray = field(default_factory=lambda: np.eye(3))      # (3,3)
     torso_omega: np.ndarray = field(default_factory=lambda: np.zeros(3))  # (3,)
 
@@ -28,6 +34,19 @@ class WBCReference:
     left_hand_pos:   Optional[np.ndarray] = None   # (3,)
     left_hand_vel:   Optional[np.ndarray] = None   # (3,)
     left_hand_force: Optional[np.ndarray] = None   # (3,) force ON the robot from the box (= +n·F/2), step 2
+
+
+@dataclass
+class TaskAccelerations:
+    '''Desired task-space accelerations from the PD layer (world frame), one per WBC task.'''
+    swing:      np.ndarray   # (3,)    swing foot linear acceleration
+    torso:      np.ndarray   # (3,)    torso angular acceleration
+    com_z:      float        #         CoM vertical acceleration
+    stance_rot: np.ndarray   # (3,3)   stance foot rotation acceleration
+    swing_rot:  np.ndarray   # (3,)    swing foot angular acceleration
+    arm:        np.ndarray   # (n_arm,) arm joint accelerations
+    right_hand: np.ndarray   # (3,)    right hand linear acceleration (zeros if no reference)
+    left_hand:  np.ndarray   # (3,)    left hand linear acceleration (zeros if no reference)
 
 
 
@@ -79,13 +98,15 @@ class WholeBodyController:
         self.Kp_com, self.Kd_com = 100.0, 20.0
         # Swing Foot Orientation
         self.Kp_swing_rot, self.Kd_swing_rot = 100.0, 20.0
+        # Stance Foot Orientation
+        self.Kp_stance_rot, self.Kd_stance_rot = 100.0, 20.0
         # Arm posture hold
         self.Kp_arm, self.Kd_arm = 100.0, 20.0
         # Hand position (critically damped: Kd = 2 sqrt(Kp))
         self.Kp_hand, self.Kd_hand = 400.0, 40.0
 
         # QP task weights
-        self.w_swing, self.w_torso, self.w_com, self.w_swing_rot, self.w_reg = 200.0, 0.5, 2.0, 1.0, 0.01
+        self.w_swing, self.w_torso, self.w_com, self.w_swing_rot, self.w_stance_rot, self.w_reg = 200.0, 0.5, 2.0, 1.0, 100.0, 0.01
         self.w_arm = 0.5         # arm posture hold
         self.w_hand = 1.0       # keep well below w_swing; >> w_torso makes the torso lean to reach
 
@@ -100,9 +121,13 @@ class WholeBodyController:
 
         frame = pin.LOCAL_WORLD_ALIGNED
 
-        # stance foot (linear rows 0:3)
-        self.J_stance = pin.getFrameJacobian(self.model, self.data, self.stance_id, frame)[:3, :]
-        self.Jdot_stance = pin.getFrameJacobianTimeVariation(self.model, self.data, self.stance_id, frame)[:3, :]
+        # stance foot: position (rows 0:3) and orientation (rows 3:6)
+        J_st = pin.getFrameJacobian(self.model, self.data, self.stance_id, frame)
+        Jdot_st = pin.getFrameJacobianTimeVariation(self.model, self.data, self.stance_id, frame)
+        # linear rows -> point-contact constraint (QP is sized for a 3D contact force)
+        self.J_stance, self.Jdot_stance = J_st[:3, :], Jdot_st[:3, :]
+        # angular rows -> stance orientation task
+        self.J_stance_rot, self.Jdot_stance_rot = J_st[3:, :], Jdot_st[3:, :]
 
         # swing foot: position (rows 0:3) and orientation (rows 3:6)
         J_sw = pin.getFrameJacobian(self.model, self.data, self.swing_id, frame)
@@ -170,6 +195,15 @@ class WholeBodyController:
         omega_swing = self.J_swing_rot @ dq
         alpha_swing_des = self.Kp_swing_rot * swing_orient_err + self.Kd_swing_rot * (ref.swing_omega - omega_swing)
 
+        ''' Stance Foot Orientation Control '''
+        # stance foot orientation: level, yawed to the landing heading reference
+        R_stance = self.data.oMf[self.stance_id].rotation
+        R_stance_des = ref.stance_rot
+        R_err_stance = R_stance_des @ R_stance.T
+        stance_orient_err = pin.log3(R_err_stance)
+        omega_stance = self.J_stance_rot @ dq
+        alpha_stance_des = self.Kp_stance_rot * stance_orient_err + self.Kd_stance_rot * (ref.stance_omega - omega_stance)
+
         ''' Arm Posture Control '''
         # arm posture: joint-space PD toward q_ref
         qdd_arm_des = self.Kp_arm * (self.q_ref[self.arm_q_idx] - q[self.arm_q_idx]) - self.Kd_arm * dq[self.arm_v_idx]
@@ -191,15 +225,26 @@ class WholeBodyController:
             l_hand_vel_des = np.zeros(3) if ref.left_hand_vel is None else ref.left_hand_vel
             xdd_l_hand_des = self.Kp_hand * (ref.left_hand_pos - l_hand_pos) + self.Kd_hand * (l_hand_vel_des - l_hand_vel)
 
-        return xdd_swing_des, alpha_torso_des, zdd_com_des, alpha_swing_des, qdd_arm_des, xdd_r_hand_des, xdd_l_hand_des
+    
+        return TaskAccelerations(
+            swing=xdd_swing_des,
+            torso=alpha_torso_des,
+            com_z=zdd_com_des,
+            swing_rot=alpha_swing_des,
+            stance_rot=alpha_stance_des,
+            arm=qdd_arm_des,
+            right_hand=xdd_r_hand_des,
+            left_hand=xdd_l_hand_des,
+        )
 
     def compute_control(self, q, dq, ref: WBCReference, stance_foot):
         self.compute_jacobians(q, dq, stance_foot)
-        xdd_swing_des, alpha_torso_des, zdd_com_des, alpha_swing_des, qdd_arm_des, xdd_r_hand_des, xdd_l_hand_des = self.pd_control(q, dq, ref)
+        acc = self.pd_control(q, dq, ref)   # TaskAccelerations
 
         J_stance, Jdot_stance = self.J_stance, self.Jdot_stance
         J_swing, Jdot_swing = self.J_swing, self.Jdot_swing
         J_swing_rot, Jdot_swing_rot = self.J_swing_rot, self.Jdot_swing_rot
+        J_stance_rot, Jdot_stance_rot = self.J_stance_rot, self.Jdot_stance_rot
         J_torso, Jdot_torso = self.J_torso, self.Jdot_torso
         J_com_z, Jdot_com_z_dq = self.J_com_z, self.Jdot_com_z_dq
         J_r_hand, Jdot_r_hand = self.J_right_hand, self.Jdot_right_hand
@@ -235,6 +280,7 @@ class WholeBodyController:
         b_eq[0:6] += J_r_hand[:, :6].T @ f_r_hand + J_l_hand[:, :6].T @ f_l_hand
 
         w1, w2, w3, w4, w5, w_arm = self.w_swing, self.w_torso, self.w_com, self.w_swing_rot, self.w_reg, self.w_arm
+        w_st = self.w_stance_rot
         # hand tasks are only on when they have a reference
         w_r_hand = self.w_hand if ref.right_hand_pos is not None else 0.0
         w_l_hand = self.w_hand if ref.left_hand_pos is not None else 0.0
@@ -245,6 +291,7 @@ class WholeBodyController:
         P[:nv, :nv] += w2 * J_torso.T @ J_torso      # torso orientation
         P[:nv, :nv] += w3 * J_com_z.T @ J_com_z      # CoM height
         P[:nv, :nv] += w4 * J_swing_rot.T @ J_swing_rot
+        P[:nv, :nv] += w_st * J_stance_rot.T @ J_stance_rot  # stance foot orientation
         P[:nv, :nv] += w5 * np.eye(nv)               # regularization
         P[:nv, :nv] += w_arm * self.S_arm.T @ self.S_arm  # arm posture
         P[:nv, :nv] += w_r_hand * J_r_hand.T @ J_r_hand  # right hand position
@@ -253,14 +300,15 @@ class WholeBodyController:
 
         # q vector
         q_vec = np.zeros(self.n_vars)
-        q_vec[:nv] += w1 * J_swing.T @ (Jdot_swing @ dq - xdd_swing_des)
-        q_vec[:nv] += w2 * J_torso.T @ (Jdot_torso @ dq - alpha_torso_des)
-        q_vec[:nv] += w3 * J_com_z.T @ (Jdot_com_z_dq - zdd_com_des)
-        q_vec[:nv] += w4 * J_swing_rot.T @ (Jdot_swing_rot @ dq - alpha_swing_des)
+        q_vec[:nv] += w1 * J_swing.T @ (Jdot_swing @ dq - acc.swing)
+        q_vec[:nv] += w2 * J_torso.T @ (Jdot_torso @ dq - acc.torso)
+        q_vec[:nv] += w3 * J_com_z.T @ (Jdot_com_z_dq - acc.com_z)
+        q_vec[:nv] += w4 * J_swing_rot.T @ (Jdot_swing_rot @ dq - acc.swing_rot)
+        q_vec[:nv] += w_st * J_stance_rot.T @ (Jdot_stance_rot @ dq - acc.stance_rot)  # stance foot orientation
         q_vec[:nv] += w5 * np.zeros(nv) # regularization — zero desired acceleration
-        q_vec[:nv] += w_arm * self.S_arm.T @ (-qdd_arm_des)  # arm posture
-        q_vec[:nv] += w_r_hand * J_r_hand.T @ (Jdot_r_hand @ dq - xdd_r_hand_des)  # right hand position
-        q_vec[:nv] += w_l_hand * J_l_hand.T @ (Jdot_l_hand @ dq - xdd_l_hand_des)  # left hand position
+        q_vec[:nv] += w_arm * self.S_arm.T @ (-acc.arm)  # arm posture
+        q_vec[:nv] += w_r_hand * J_r_hand.T @ (Jdot_r_hand @ dq - acc.right_hand)  # right hand position
+        q_vec[:nv] += w_l_hand * J_l_hand.T @ (Jdot_l_hand @ dq - acc.left_hand)  # left hand position
 
         mu_pyramid = self.mu / np.sqrt(2)
         G_fric = np.zeros((5, self.n_vars))
@@ -287,8 +335,7 @@ class WholeBodyController:
         x = solve_qp(P, q_vec, A=A_eq, b=b_eq, G=G_ineq, h=h_ineq, solver="quadprog")
 
         if x is None:
-            print("WBC QP infeasible — falling back to gravity compensation")
-            return (self.data.g)[6:]
+            raise WBCInfeasible("WBC QP infeasible")
 
 
         qdd = x[:nv]
@@ -309,7 +356,7 @@ class WholeBodyController:
         # print("Swing Vel (Jacobian):", swing_vel)
         
         # # what the QP actually commanded for the swing foot
-        # print("desired swing acc:", xdd_swing_des)
+        # print("desired swing acc:", acc.swing)
         # print("commanded swing acc:", foot_acc_commanded)
         # print()
         # ---- solve for tau ---- #

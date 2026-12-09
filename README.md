@@ -304,6 +304,11 @@ Found while writing the technical notes (`docs/technical_notes.tex`):
 - ✅ ~~Poor foot placement while turning~~ → replan mid-step
 - ✅ ~~Robot walked in world directions instead of its own~~ → MuJoCo stores the base's linear
   velocity in the world frame, Pinocchio expects the base frame; it is now rotated: `v_base = R_baseᵀ v_world`
+- ✅ ~~Stance foot swiveled, making the robot unstable~~ → no WBC task held the stance foot's orientation,
+  because the point contact constrains only its linear acceleration. Added a stance-orientation task that
+  mirrors the swing one: at touchdown the foot's yaw is latched (`R_des = Rz(ψ_touchdown)`, level) and a PD
+  on the angular rows of the stance Jacobian drives the foot's angular velocity to zero (`w_stance_rot = 100`).
+  The contact model still has no yaw moment, so add a contact `m_z` with `|m_z| ≤ μ_t f_z` if the foot slips again.
 
 ## TODO
 - Box pose controller (above): object-level impedance → grasp-matrix force split → hand impedance

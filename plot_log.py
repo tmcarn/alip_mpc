@@ -109,6 +109,59 @@ def main():
     axs[2].set_xlabel("time (s)")
     figs["box_tracking_error"] = fig
 
+    # --- 5. object impedance: desired wrench vs what the hands plan / apply ---
+    if "box_w_des" in d:
+        rows = (("F_x (N)", 0), ("F_y (N)", 1), ("M_z (N·m)", 2))
+        fig, axs = plt.subplots(3, 1, sharex=True, figsize=(9, 6.5))
+        fig.suptitle("Wrench on the box (world frame): impedance w_des vs planned / measured hands")
+        for ax, (label, k) in zip(axs, rows):
+            stance_shading(ax, t, st)
+            ax.plot(t, d["box_w_meas"][:, k], color=INK, lw=0.8, alpha=0.6, label="measured at hands")
+            ax.plot(t, d["box_w_planned"][:, k], "--", color=C_LEFT, lw=1.2, label="planned (engaged hands)")
+            ax.plot(t, d["box_w_des"][:, k], color=C_RIGHT, label="impedance w_des")
+            if "box_w_grasp" in d:
+                ax.plot(t, d["box_w_grasp"][:, k], ":", color=C_3, lw=1.6, label="achievable G f")
+            ax.set_ylabel(label)
+        axs[0].legend(loc="upper right", ncol=4)
+        axs[-1].set_xlabel("time (s)")
+        figs["box_wrench"] = fig
+
+        # --- 6. impedance terms: spring + damper + friction = w_des ---
+        fig, axs = plt.subplots(2, 1, sharex=True, figsize=(9, 5))
+        fig.suptitle("Object impedance terms (w_des = spring + damper + friction)")
+        for ax, (label, k) in zip(axs, (("F_x (N)", 0), ("M_z (N·m)", 2))):
+            ax.plot(t, d["box_w_spring"][:, k], color=C_RIGHT, lw=1, label="spring −K e")
+            ax.plot(t, d["box_w_damper"][:, k], color=C_LEFT, lw=1, label="damper −D ė")
+            ax.plot(t, d["box_w_fric"][:, k], color=C_3, lw=1, label="friction ff")
+            ax.plot(t, d["box_w_des"][:, k], color=INK, lw=1.6, label="w_des")
+            ax.set_ylabel(label)
+        axs[0].legend(loc="upper right", ncol=4)
+        axs[-1].set_xlabel("time (s)")
+        figs["box_impedance_terms"] = fig
+
+    # --- 7. grasp-map hand forces (push-only) vs the open-loop plan ---
+    if "hand_f_imp" in d:
+        from constants import HAND_F_MIN, HAND_F_MAX
+        fig, ax = plt.subplots(1, 1, figsize=(9, 3.8))
+        fig.suptitle("Push force per hand: grasp map of w_des (bounded) vs open-loop equal split")
+        stance_shading(ax, t, st)
+        sat = d["grasp_saturated"] > 0.5
+        ax.fill_between(t, 0, 1, where=sat, transform=ax.get_xaxis_transform(),
+                        color=C_LEFT, alpha=0.08, lw=0, label="bound active")
+        ax.axhline(HAND_F_MIN, color=INK, lw=0.8, ls=":")
+        ax.axhline(HAND_F_MAX, color=INK, lw=0.8, ls=":")
+        ax.plot(t, d["hand_f_imp"][:, 0], color=C_RIGHT, label="right (grasp map)")
+        ax.plot(t, d["hand_f_imp"][:, 1], color=C_LEFT, label="left (grasp map)")
+        if "hand_fn_openloop" in d:   # newer logs: open-loop equal split, logged for comparison
+            ax.plot(t, d["hand_fn_openloop"], "--", color=INK, lw=1, label="open-loop F_des/2")
+        else:                         # older logs: the planned force WAS the open-loop one
+            ax.plot(t, d["hand_fn_planned_right"], "--", color=C_RIGHT, lw=1, label="right open-loop")
+            ax.plot(t, d["hand_fn_planned_left"], "--", color=C_LEFT, lw=1, label="left open-loop")
+        ax.set_ylabel("N")
+        ax.set_xlabel("time (s)")
+        ax.legend(loc="upper right", ncol=3)
+        figs["hand_force_split"] = fig
+
     for fig in figs.values():
         fig.tight_layout()
     if args.save:
