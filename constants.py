@@ -27,11 +27,11 @@ REPLAN_FREEZE_FRAC = 0.85  # stop re-solving after this fraction of the step (no
 
 # Push planning: the controller's ESTIMATES of the box (not read from the sim, so they can be wrong)
 BOX_DIM = 1.5 # m, full side length (box.xml size="0.75 ..." is the HALF-size)
-BOX_MASS_EST = 1.0     # kg
+BOX_MASS_EST = 12.0     # kg
 BOX_INERTIA_EST = (BOX_MASS_EST * BOX_DIM**2) / 6  # kg*m^2, about the vertical axis
 BOX_MU_EST = 0.5        # box-floor friction coefficient
 
-BOX_DAMPING_RATIO = 1.0 # Critically damped (zeta=1) for the box's impedance model
+BOX_DAMPING_RATIO = 0.8 # Critically damped (zeta=1) for the box's impedance model
 BOX_NATURAL_FREQUENCY = 3.0  # natural frequency for the box's impedance model
 BOX_R_BLEND = 1.0       # m, heading blend radius: steer toward the subgoal beyond it, match the goal yaw at the subgoal
 # Robot follows the box: yaw rate command set once per step, at touchdown

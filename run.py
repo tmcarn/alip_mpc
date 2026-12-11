@@ -288,7 +288,6 @@ class WalkingController:
 
         first_step = self.final_swing_target is None  # always plan on the first tick
         if touched_down or past_max or first_step:
-        # if self.phase_counter >= self.steps_per_phase: # impact has occured
             self.phase_counter = 0
 
             # the foot that was swinging has landed -> becomes new stance foot and vice versa
@@ -397,10 +396,6 @@ def run():
     pts, nrm, centered = box_geom.hand_push_points(push_dir, box_pos, box_R,
                                                    push_height=0.9, hand_spacing=0.5)
     controller.set_hand_contacts(pts, nrm)
-    print("hand contacts (world):", box_pos + pts @ box_R.T, "centered:", centered)
-
-    # print("START:", controller.get_foot_pos("left_foot"), controller.get_foot_pos("right_foot"))
-
     viz = DebugVisualizer(env.viewer)
 
     logger = Logger()
@@ -412,9 +407,6 @@ def run():
     box_vel_subgoal = np.array([0.0, 0.0, 0.0])  # world frame, (dx, dy, omega)
     controller.box_subgoal = box_pos_subgoal
     controller.box_vel_subgoal = box_vel_subgoal
-    # BOX_GOAL_XY = box_pos[:2] + np.array([1.5, 0.0])
-    # BOX_GOAL_YAW = 0.0
-    # BOX_V_DES = 0.0             # desired box speed along the push (m/s), for the velocity error
 
     RECORD = True               # save logs/run_sagittal.mp4 and logs/run_top_down.mp4 (sim-time 30 fps)
     if RECORD:

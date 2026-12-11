@@ -3,12 +3,20 @@
 
     <include file="box.xml"/>
 
+    <!-- MuJoCo's standard blue checker ground (skybox comes from humanoid_3D.xml) -->
+    <asset>
+        <texture type="2d" name="groundplane" builtin="checker" mark="edge" rgb1="0.2 0.3 0.4"
+            rgb2="0.1 0.2 0.3" markrgb="0.8 0.8 0.8" width="300" height="300"/>
+        <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5"
+            reflectance="0.2"/>
+    </asset>
+
     <!-- humanoid_3D.xml has no ground/light of its own (the biped file does;
          if you switch back to it, this floor is redundant but harmless) -->
     <worldbody>
         <light name="sun" directional="true" dir="-1 -1 -2" castshadow="true"
             diffuse="1.2 1.2 1.2" specular="0.3 0.3 0.3" ambient="0.3 0.3 0.3"/>
-        <geom name="floor" type="plane" size="50 50 0.1" rgba="0.3 0.3 0.3 1"/>
+        <geom name="floor" type="plane" size="50 50 0.1" material="groundplane"/>
 
         <!-- Fixed world cameras, centered at x = 1.3 (between the robot start and the box goal). -->
         <!-- sagittal: from the -y side looking along +y (image: x right, z up) -->
