@@ -39,6 +39,7 @@ FOLLOW_K_HEADING = 0.5 / STEP_DURATION   # 1/s, closes ~half the heading error e
 FOLLOW_YAW_RATE_MAX = 0.4                # rad/s, clip on the yaw rate command
 
 BOX_V_MAX = 0.15      # m/s, box cruise speed far from the subgoal (sets the spring error clip D v_max / K)
+BOX_A_MAX = 0.01      # m/s^2, peak box acceleration along the spline trajectory (sets its duration T)
 
 # Hand force limits for the grasp-map force distribution (pushing only, per hand, N)
 HAND_F_MIN = 5.0    # keep each engaged hand pressed on the box

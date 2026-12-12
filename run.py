@@ -7,6 +7,7 @@ from env import BipedEnv
 
 from swingtraj import SwingTrajectory
 from torsotraj import TorsoYawTrajectory, Rz, yaw_from_R
+from boxtraj import BoxTraj
 
 from alip_mpc import ALIP_MPC
 from wbc import WholeBodyController, WBCReference, WBCInfeasible
@@ -19,7 +20,7 @@ from debug_viz import DebugVisualizer
 from logger import Logger
 
 class WalkingController:
-    def __init__(self, model, data, dt, mpc, wbc, swing_planner, torso_yaw_planner):
+    def __init__(self, model, data, dt, mpc, wbc, swing_planner, torso_yaw_planner, box_planner):
         self.pin_model = model
         self.pin_data = data 
 
@@ -42,11 +43,15 @@ class WalkingController:
         self.mpc:ALIP_MPC = mpc
         self.wbc:WholeBodyController = wbc
 
+        # Trajectory Planners
         self.swing_planner:SwingTrajectory = swing_planner
         self.torso_yaw_planner:TorsoYawTrajectory = torso_yaw_planner
+        self.box_planner:BoxTraj = box_planner
 
-        self.object_impedance = ObjectImpedance()
+        self.object_impedance = ObjectImpedance() 
         self.grasp = GraspForceDistribution()   # w_des -> push force per hand (grasp map, push-only)
+
+        self.pushing_time = 0.0
 
         self.cmd_lin_vel = np.array([0.5, 0.0])  # [forward, lateral] command velocity, body (stance foot) frame
         self.cmd_yaw_rate = 0.0  # yaw rate command (rad/s)
@@ -194,8 +199,11 @@ class WalkingController:
         Uses self.R_stance_yaw, so call after get_ALIP_state(). Returns None when no hand is engaged.
         '''
         forces = self.get_planned_hand_forces()
+
+        # Returns None when no contacts are planned
         if all(f is None for f in forces.values()):
             return None
+        
         p_st = self.get_foot_pos(self.stance_foot)
         tau = np.zeros(3)
         for i, h in enumerate(HANDS):
@@ -282,46 +290,48 @@ class WalkingController:
         '''
         swing_pos = self.get_foot_pos(self.swing_foot)
 
+        # Detect Touchdown
+        # TODO: Eventually use force sensing throught the joints to detect touch down
         past_min = self.phase_counter >= int(MIN_FRAC * self.steps_per_phase)
         past_max = self.phase_counter >= int(MAX_FRAC * self.steps_per_phase)
         touched_down = past_min and swing_pos[2] <= HEIGHT_EPS
 
         first_step = self.final_swing_target is None  # always plan on the first tick
-        if touched_down or past_max or first_step:
+        
+        if touched_down or past_max or first_step: # TOUCHDOWN HAS OCCURED
             self.phase_counter = 0
 
             # the foot that was swinging has landed -> becomes new stance foot and vice versa
             self.stance_foot, self.swing_foot = self.swing_foot, self.stance_foot
 
-            # latch the new stance foot's heading at touchdown: hold it level at that yaw
+            # Hold the new stance foot's heading at touchdown for the entire step
             self.stance_foot_rot_target = Rz(yaw_from_R(self.get_foot_rot(self.stance_foot)))
 
             # robot follows the box heading: yaw rate for this step (used by the planner resets below)
-            self.compute_follow_command()
+            # self.compute_follow_command()
 
             # Only on impact, calculate next footstep location
             x = self.get_ALIP_state(q, dq)
-            # print("ALIP STATE: ", x)
             u_st = self.mpc.solve_mpc(x, self.cmd_lin_vel, self.stance_foot,
-                                      tau_ext=self.get_push_torque())  # stance foot frame, planned hand-force torque
-            u = self.R_stance_yaw @ np.array([u_st[0], u_st[1], 0.0])          # -> world frame
-            new_stance_pos = self.get_foot_pos(self.stance_foot)
-            self.final_swing_target = new_stance_pos + u
+                                      tau_ext=self.get_push_torque()) 
+            u = self.R_stance_yaw @ np.array([u_st[0], u_st[1], 0.0]) # Converted to world frame
+
+            # Update final swing target (world frame)
+            stance_pos = self.get_foot_pos(self.stance_foot)
+            self.final_swing_target = stance_pos + u
             self.final_swing_target[2] = 0.05
 
-            # self.final_swing_target = self.get_foot_pos(self.swing_foot) # Used for standing still
+            # Reset Trajectory Planners with new swing foot / torso targets
             self.swing_planner.reset(self.get_foot_pos(self.swing_foot), self.final_swing_target,
                                      self.get_foot_rot(self.swing_foot), self.cmd_yaw_rate) # (Initial Position , Final Position, Initial Rotation, Cmd Yaw Rate)
             self.torso_yaw_planner.reset(self.pin_data.oMf[self.torso_id].rotation, self.cmd_yaw_rate) # (Initial Rotation, Cmd Yaw Rate)
 
-        # --- mid-step re-solve (Gibson et al. Eq. 9) ---
         # Re-plan from the measured state, predicted to the end of the step, so model errors
         # during the step (e.g. while turning) are corrected before touchdown.
         elif (self.phase_counter % self.replan_every == 0
-              and self.phase_counter < REPLAN_FREEZE_FRAC * self.steps_per_phase):
+              and self.phase_counter < REPLAN_FREEZE_FRAC * self.steps_per_phase): # Esures planning does not take place too late in landing phase
             self.replan(q, dq, self.phase_counter * self.dt)
 
-        # print("Swing Foot Position:", self.get_foot_pos(self.swing_foot))
         # --- per-tick swing target ---
         t_phase = self.phase_counter * self.dt
 
@@ -337,7 +347,6 @@ class WalkingController:
         self.torso_yaw_target = self.torso_yaw_planner.get_target(t_phase)
         self.torso_yaw_vel_target = self.torso_yaw_planner.get_velocity(t_phase)
 
-        # Caluclate tau, based on swing foot and swing target
         # --- WBC ---
         hand_ref = self.get_hand_reference()  # hands on the box contact points, moving with the box
         hand_force = self.get_planned_hand_forces()  # planned (not measured) force, only while engaged
@@ -357,10 +366,13 @@ class WalkingController:
             left_hand_force=hand_force["left_hand"],
         )
 
+        # Caluclate tau, based on generated reference
         tau = self.wbc.compute_control(q, dq, ref, self.stance_foot)
         tau = np.clip(tau, -self.wbc.tau_limits, self.wbc.tau_limits)
 
+        # Increment the step phase
         self.phase_counter += 1
+        self.pushing_time += 
 
         return tau
 
@@ -380,6 +392,7 @@ def run():
     T_s = STEP_DURATION
 
     mpc = ALIP_MPC(T_s, H=H, dt_control=dt)
+    
     swing = SwingTrajectory(clearance=0.1)
     torso_yaw = TorsoYawTrajectory(yaw_init=0.0)
     
@@ -402,8 +415,8 @@ def run():
     LOG_PATH = "logs/run.npz"   # plot with: python plot_log.py logs/run.npz
     LOG_EVERY = 10              # log every N ticks (10 ms)
 
-    # Box subgoal for the object impedance. w_des is logged only (the hands still push open loop).
-    box_pos_subgoal = np.array([6.0, 0.0, 0.0])  # world frame, (x, y, yaw); box starts at x = 1.2
+    # Box subgoal for the object impedance
+    box_pos_subgoal = np.array([6.0, 0.0, 0.0])  # world frame, (x, y, yaw)
     box_vel_subgoal = np.array([0.0, 0.0, 0.0])  # world frame, (dx, dy, omega)
     controller.box_subgoal = box_pos_subgoal
     controller.box_vel_subgoal = box_vel_subgoal
