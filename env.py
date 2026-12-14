@@ -31,6 +31,12 @@ class BipedEnv:
         # Unactuated box (free body). It adds 7 qpos / 6 qvel entries that the
         # robot-only Pinocchio model doesn't know about, so keep them separate.
         self.box = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "box")
+        # True box mass from constants.py (overrides box.xml). The inertia scales with the mass
+        # (same shape and uniform density); mj_setConst refreshes the derived constants.
+        scale = BOX_MASS / self.mj_model.body_mass[self.box]
+        self.mj_model.body_mass[self.box] = BOX_MASS
+        self.mj_model.body_inertia[self.box] *= scale
+        mujoco.mj_setConst(self.mj_model, self.mj_data)
         box_jnt = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, "box_free")
         qa, va = self.mj_model.jnt_qposadr[box_jnt], self.mj_model.jnt_dofadr[box_jnt]
         self.box_qpos_idx = np.arange(qa, qa + 7)

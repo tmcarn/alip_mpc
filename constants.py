@@ -25,11 +25,11 @@ HEIGHT_EPS = 0.06       # just above final_swing_target[2] (0.05) so it triggers
 REPLAN_PERIOD = 0.004   # s, mid-step MPC re-solve period (paper: 250 Hz)
 REPLAN_FREEZE_FRAC = 0.85  # stop re-solving after this fraction of the step (no last-moment target jumps)
 
-# Push planning: the controller's ESTIMATES of the box (not read from the sim, so they can be wrong)
+# Box properties, shared by the controllers and the sim (BOX_MASS overrides box.xml in env.py)
 BOX_DIM = 1.5 # m, full side length (box.xml size="0.75 ..." is the HALF-size)
-BOX_MASS_EST = 1.0     # kg
-BOX_INERTIA_EST = (BOX_MASS_EST * BOX_DIM**2) / 6  # kg*m^2, about the vertical axis
-BOX_MU_EST = 0.5        # box-floor friction coefficient
+BOX_MASS = 12.0         # kg, box mass: set in the sim (overrides box.xml, in env.py) and used by the controllers
+BOX_INERTIA = (BOX_MASS * BOX_DIM**2) / 6  # kg*m^2, about the vertical axis
+BOX_MU = 0.5        # box-floor friction coefficient
 
 BOX_DAMPING_RATIO = 1.0 # Critically damped (zeta=1) for the box's impedance model
 BOX_NATURAL_FREQUENCY = 3.0  # natural frequency for the box's impedance model

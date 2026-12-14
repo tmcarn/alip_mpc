@@ -66,7 +66,7 @@ class WalkingController:
         self.hand_vel_ff = True          # feed the box's velocity forward (False -> v_des = 0, hands lag)
 
         # Planned push force; sets each hand's depth inside the face (normal-force admittance)
-        self.push = PushForceController(dt, BOX_MASS_EST, BOX_MU_EST)
+        self.push = PushForceController(dt, BOX_MASS, BOX_MU)
 
         # box state, updated every tick with set_box_state()
         self.box_pos, self.box_R = None, None
@@ -114,7 +114,7 @@ class WalkingController:
         push_dir = self.push_direction()   # into the pushed face, world xy
         x_err[2] = self.object_impedance.blended_heading_error(self.box_pose2d, self.box_subgoal, push_dir)
         xd_err = self.box_vel2d - self.box_vel_subgoal
-        w_fric = self.object_impedance.compute_friction_wrench(self.box_vel2d, x_err, BOX_MU_EST)
+        w_fric = self.object_impedance.compute_friction_wrench(self.box_vel2d, x_err, BOX_MU)
         self.w_des = self.object_impedance.compute_desired_wrench(x_err, xd_err, w_fric)
         return self.w_des
 
@@ -525,13 +525,15 @@ def run():
                 footstep_plan=controller.final_swing_target, # magenta sphere (the MPC landing spot)
                 com=controller.com_pos,
                 torso_body_id=env.torso,
-                draw_world=True
+                draw_world=True,
+                box_goal=box_pos_subgoal,   # translucent green ghost of the box at its target pose
+                box_half_size=BOX_DIM / 2,
             )
 
             if not env.viewer.is_running():   # closing the viewer ends the run (and saves the log)
                 break
             env.render()
-            time.sleep(dt*1)
+            time.sleep(dt*0.25)
     except KeyboardInterrupt:
         pass
     except WBCInfeasible as e:

@@ -54,6 +54,27 @@ class DebugVisualizer:
         pos[2] = 0.0
         self.add_sphere(pos, radius=0.04, rgba=(1.0, 0, 0, 1.0)) # red
 
+    def add_box_ghost(self, pose2d, half_size, rgba=(0.2, 0.8, 0.3, 0.25)):
+        """
+        Translucent box resting on the floor (drawn only, no collision).
+        pose2d:    (x, y, yaw) in the world frame, yaw from the world x axis
+        half_size: box half side length (m)
+        """
+        g = self._next_geom()
+        if g is None:
+            return
+        x, y, yaw = pose2d
+        c, s = np.cos(yaw), np.sin(yaw)
+        rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        mujoco.mjv_initGeom(
+            g,
+            type=mujoco.mjtGeom.mjGEOM_BOX,
+            size=np.full(3, half_size, dtype=float),
+            pos=np.array([x, y, half_size], dtype=float),
+            mat=rot.flatten(),
+            rgba=np.asarray(rgba, dtype=float),
+        )
+
     def add_world_frame(self, length=0.25, width=0.008):
         """World frame at the origin: identity rotation, drawn slightly larger."""
         self.add_frame_axes(np.zeros(3), np.eye(3), length=length, width=width)
@@ -106,12 +127,14 @@ class DebugVisualizer:
     # ------------------------------------------------------------------ #
     def draw(self, mj_data, foot_body_ids, swing_target=None,
              footstep_plan=None, com=None, torso_body_id=None,
-             draw_world=True):
+             draw_world=True, box_goal=None, box_half_size=None):
         """
         Clear and draw foot frames + optional swing/plan markers, world frame,
         and torso frame.
         foot_body_ids: dict like {"right_foot": id, "left_foot": id}
         torso_body_id: int body id for the torso (optional)
+        box_goal:      (x, y, yaw) target pose of the box, drawn as a translucent ghost (optional)
+        box_half_size: box half side length (m), needed with box_goal
         """
         self.clear()
 
@@ -133,3 +156,5 @@ class DebugVisualizer:
             self.add_footstep_plan(footstep_plan)
         if com is not None:
             self.add_com(com)
+        if box_goal is not None:
+            self.add_box_ghost(box_goal, box_half_size)

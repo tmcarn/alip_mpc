@@ -5,8 +5,8 @@ from constants import *
 
 class ObjectImpedance:
     def __init__(self):
-        self.mass = BOX_MASS_EST
-        self.inertia = BOX_INERTIA_EST
+        self.mass = BOX_MASS
+        self.inertia = BOX_INERTIA
         self.damping_ratio = BOX_DAMPING_RATIO
         self.natural_frequency = BOX_NATURAL_FREQUENCY
 
