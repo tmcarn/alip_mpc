@@ -27,7 +27,7 @@ REPLAN_FREEZE_FRAC = 0.85  # stop re-solving after this fraction of the step (no
 
 # Box properties, shared by the controllers and the sim (BOX_MASS overrides box.xml in env.py)
 BOX_DIM = 1.5 # m, full side length (box.xml size="0.75 ..." is the HALF-size)
-BOX_MASS = 12.0         # kg, box mass: set in the sim (overrides box.xml, in env.py) and used by the controllers
+BOX_MASS = 2.0         # kg, box mass: set in the sim (overrides box.xml, in env.py) and used by the controllers
 BOX_INERTIA = (BOX_MASS * BOX_DIM**2) / 6  # kg*m^2, about the vertical axis
 BOX_MU = 0.5        # box-floor friction coefficient
 
@@ -41,5 +41,5 @@ FOLLOW_YAW_RATE_MAX = 0.4                # rad/s, clip on the yaw rate command
 BOX_V_MAX = 0.15      # m/s, box cruise speed far from the subgoal (sets the spring error clip D v_max / K)
 
 # Hand force limits for the grasp-map force distribution (pushing only, per hand, N)
-HAND_F_MIN = 5.0    # keep each engaged hand pressed on the box
+HAND_F_MIN = 0.0    # Unilateral Constraint
 HAND_F_MAX = 60.0   # per-hand push limit
