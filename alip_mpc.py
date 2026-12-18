@@ -140,8 +140,11 @@ class ALIP_MPC:
         cmd_vel = [vx, vy]; for stepping in place pass [0, 0].
         Lateral sway alternates each step; sagittal travel rides on Ly_des.
         '''
-        # sigma for the FIRST horizon step, keyed to current stance foot.
-        sigma0 = +1.0 if stance_foot == "right_foot" else -1.0
+        # sigma for the FIRST horizon block. Each block is the state just AFTER an impact, measured
+        # from the NEW stance foot, so sigma is keyed to the next stance foot (+1 right, -1 left),
+        # not the current one (keying it to the current one mirrors the lateral reference and
+        # makes the gait drift sideways at the minimum step width).
+        sigma0 = -1.0 if stance_foot == "right_foot" else +1.0
 
         if verbose:
             print(f"CMD VEL: {cmd_vel}")
@@ -231,69 +234,110 @@ class ALIP_MPC:
             print("MPC QP solved. U:", U[:2])
         return U[:2]
     
-    def run_mpc(self, cmd_vel, steps=10):
-        curr_world_u = [0, 0.1] # left foot stance
+    def run_mpc(self, cmd_vel, steps=10, n_sub=50, x0=None, tau_ext=None):
+        '''
+        Closed-loop rollout of the ALIP model under the MPC (no robot).
+        Starts in right stance with the stance foot at (0, -W/2), on the lateral periodic orbit.
+        Within each step the ALIP is integrated exactly at n_sub samples to draw the CoM curve;
+        at the end of the step the MPC footstep is applied (propagate-then-impact).
+
+        cmd_vel: [vx, vy] (m/s), stance frame (= world here, no yaw)
+        x0:      initial ALIP state [xc, yc, Lx, Ly] relative to the stance foot (None -> on the
+                 orbit, shifted by the torque as in make_X_ref, i.e. already pushing)
+        tau_ext: (2,) constant external torque [tau_x, tau_y] about the stance foot (N m), applied
+                 to the model and given to the MPC (None -> 0)
+        Returns (com (N, 2) world xy, footsteps (steps+1, 2) world xy, stance foot name per footstep).
+        '''
+        tau = np.zeros(2) if tau_ext is None else np.asarray(tau_ext, dtype=float)
         stance_foot = "right_foot"
-        swing_foot = "left_foot"
+        p_stance = np.array([0.0, -0.5 * self.W])
 
-        sigma = +1
+        if x0 is None:
+            yc_des, Lx_des = self.lateral_orbit_closed_form(+1.0)
+            x0 = np.array([-tau[1] / (self.m * self.g), yc_des + tau[0] / (self.m * self.g), Lx_des, 0.0])
+        x = np.asarray(x0, dtype=float)
 
-        yc_des, Lx_des = self.lateral_orbit_closed_form(sigma)
+        # exact sample-and-hold discretization with the constant torque: x+ = Ad x + Gamma tau
+        Ad_sub = scipy.linalg.expm(self.A * self.T_s / n_sub)
+        d_sub = make_force_input(self.A, self.E, self.T_s / n_sub) @ tau
+        d_step = self.Gamma_T @ tau
 
-        x = np.array([
-            0.0,        # xc: in-place → on-orbit value is 0
-            yc_des,     # yc on orbit
-            Lx_des,     # Lx on orbit
-            0.0,        # Ly: in-place → 0
-        ])
+        com = []
+        footsteps, feet = [p_stance.copy()], [stance_foot]
+        for _ in range(steps):
+            u = self.solve_mpc(x, cmd_vel, stance_foot, tau_ext=tau)   # next foot, relative to the stance foot
 
-        com_traj = []
-        foot_traj = []
+            # continuous CoM over this step, world frame
+            x_k = x.copy()
+            for _ in range(n_sub):
+                com.append(p_stance + x_k[:2])
+                x_k = Ad_sub @ x_k + d_sub
 
-        # com_traj.append(curr_world_u + x[:2])
-        # foot_traj.append(curr_world_u)
+            x = self.impact_map(self.Ad @ x + d_step, u)  # state relative to the new stance foot
+            p_stance = p_stance + u
+            stance_foot = "left_foot" if stance_foot == "right_foot" else "right_foot"
+            footsteps.append(p_stance.copy())
+            feet.append(stance_foot)
 
-        for i in range(steps):
-            u = self.solve_mpc(x, cmd_vel, stance_foot)
-            # print(f'PRE-STEP X = {x}')
-            # print(f"NEXT FOOTSTEP = {u}")
-            # print(f"Step {i}: x={x} --> footstep = {u}")
-            
-            # record pre-transition CoM in world frame
-            com_traj.append(curr_world_u + x[:2])
-            
-            # apply step transition
-            x = self.step_transition(x, u)
-            # x = self.impact_map(x,u)
-            # print(f'POST-STEP X = {x}')
-            # print()
-            foot_traj.append(curr_world_u + u)
-            curr_world_u += u
-            
-            stance_foot, swing_foot = swing_foot, stance_foot
-            
-        return np.array(com_traj), np.array(foot_traj)
-    
-    def plot_steps(self, com_traj, foot_traj):
-        plt.figure()
-        # plt.plot(com_traj[:, 0], com_traj[:, 1], 'b-', linewidth=1, alpha=0.5)
-        plt.scatter(com_traj[:, 0], com_traj[:, 1], label='CoM', marker='o', color='blue', s=10)
-        plt.scatter(foot_traj[:, 0], foot_traj[:, 1], label='Feet', marker='x', color='red', s=100)
-        for i in range(len(foot_traj)):
-            plt.annotate(str(i), foot_traj[i], textcoords="offset points", xytext=(5, -10), color='red', fontsize=8)
-        plt.xlabel('x (m)')
-        plt.ylabel('y (m)')
-        plt.legend()
-        plt.axis('equal')
-        plt.grid(True)
-        plt.show()
+        com.append(p_stance + x[:2])
+        return np.array(com), np.array(footsteps), feet
+
+    def plot_steps(self, com, footsteps, feet, title=None, save_path=None, ax=None):
+        '''
+        CoM ground track and footsteps (world xy). Footsteps are numbered in landing order.
+        ax: axes to draw into (None -> a new figure with its own legend).
+        '''
+        own_fig = ax is None
+        fig, ax = plt.subplots(figsize=(9, 4)) if own_fig else (ax.figure, ax)
+        ax.plot(com[:, 0], com[:, 1], color="tab:blue", linewidth=1.8, label="CoM")
+        ax.plot(*com[0], "o", color="tab:blue", markersize=5)
+
+        for side, color in (("right_foot", "tab:red"), ("left_foot", "tab:green")):
+            idx = [i for i, f in enumerate(feet) if f == side]
+            ax.scatter(footsteps[idx, 0], footsteps[idx, 1], marker="s", s=60, color=color,
+                       label=side.replace("_", " "), zorder=3)
+        for i, p in enumerate(footsteps):
+            ax.annotate(str(i), p, textcoords="offset points", xytext=(6, -10), fontsize=8)
+
+        ax.set_xlabel("x (m)")
+        ax.set_ylabel("y (m)")
+        ax.set_aspect("equal")
+        ax.grid(True, alpha=0.3)
+        if title:
+            ax.set_title(title)
+        if own_fig:
+            ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.4), ncol=3, frameon=False)
+            fig.tight_layout()
+        if save_path:
+            fig.savefig(save_path, dpi=150)
+        return fig
 
 if __name__ == "__main__":
-    T_s = STEP_DURATION
-    model = ALIP_MPC(T_s)
+    model = ALIP_MPC(STEP_DURATION, H=H)
 
-    com_traj, foot_traj = model.run_mpc([0,0])
-    model.plot_steps(com_traj, foot_traj)
+    cmd_vel = [0.5, 0.0]   # [vx, vy] (m/s)
+    com, footsteps, feet = model.run_mpc(cmd_vel, steps=6)
+
+    # Same rollout with the push torque: the box pushes the hands back with F (= mu m_box g, the
+    # sliding force) at hand height h, so tau = r x f about the stance foot with f = (-F, 0, 0):
+    # tau_y = -h F, tau_x = 0. The orbit shifts forward by -tau_y / (m g) (lean into the box).
+    F_push, h_push = BOX_MU * BOX_MASS * G, 0.90
+    tau_push = np.array([0.0, -h_push * F_push])
+    com_f, footsteps_f, feet_f = model.run_mpc(cmd_vel, steps=6, tau_ext=tau_push)
+
+    # both rollouts in one figure, stacked on a shared x axis
+    fig, (ax_free, ax_push) = plt.subplots(2, 1, figsize=(9, 5.5), sharex=True)
+    model.plot_steps(com, footsteps, feet, title="ALIP-MPC rollout", ax=ax_free)
+    model.plot_steps(com_f, footsteps_f, feet_f, title="ALIP-MPC rollout with Push Force", ax=ax_push)
+    ax_free.set_xlabel("")
+    handles, labels = ax_free.get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=3, frameon=False)
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+
+    import os
+    os.makedirs("logs/plots", exist_ok=True)
+    fig.savefig("logs/plots/alip_mpc_rollout.png", dpi=200)
+    plt.show()
 
 
 

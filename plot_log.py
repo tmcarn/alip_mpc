@@ -1,8 +1,11 @@
 '''
 Plot a run log saved by run.py.
 
-    python plot_log.py logs/run.npz            # show
-    python plot_log.py logs/run.npz --save     # also write PNGs next to the log
+    python plot_log.py logs/run.npz              # show, and write PNGs to logs/plots/
+    python plot_log.py logs/run.npz --no-save    # show only
+    python plot_log.py logs/run.npz --out DIR    # write the PNGs to DIR instead
+
+PNGs are named <log name>_<plot>.png, e.g. logs/plots/run_hand_forces.png.
 '''
 import argparse
 import os
@@ -35,7 +38,8 @@ def stance_shading(ax, t, stance_is_left):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("log", nargs="?", default="logs/run.npz")
-    ap.add_argument("--save", action="store_true")
+    ap.add_argument("--no-save", action="store_true", help="only show the plots")
+    ap.add_argument("--out", default=None, help="folder for the PNGs (default: plots/ next to the log)")
     args = ap.parse_args()
 
     d = np.load(args.log)
@@ -95,32 +99,31 @@ def main():
     figs["box_velocity"] = fig
 
     # --- 4. box tracking error ---
-    fig, axs = plt.subplots(3, 1, sharex=True, figsize=(9, 6.5))
-    fig.suptitle("Box tracking error (goal − box)")
+    fig, axs = plt.subplots(2, 1, sharex=True, figsize=(9, 5))
+    fig.suptitle("Box Tracking Error")
     e = d["box_pos_err"]
     axs[0].plot(t, e[:, 0], color=C_RIGHT, label="x")
     axs[0].plot(t, e[:, 1], color=C_LEFT, label="y")
     axs[0].set_ylabel("position (m)")
     axs[0].legend(loc="upper right", ncol=2)
-    axs[1].plot(t, np.degrees(d["box_yaw_err"]), color=C_RIGHT)
+    yaw_err_deg = np.degrees(d["box_yaw_err"])
+    axs[1].plot(t, yaw_err_deg, color=C_RIGHT)
+    # fixed symmetric range so a sub-degree wobble isn't blown up to fill the axis
+    yaw_lim = max(5.0, 1.1 * np.max(np.abs(yaw_err_deg)))
+    axs[1].set_ylim(-yaw_lim, yaw_lim)
     axs[1].set_ylabel("yaw (deg)")
-    axs[2].plot(t, d["box_vel_err"], color=C_RIGHT)
-    axs[2].set_ylabel("speed along push (m/s)")
-    axs[2].set_xlabel("time (s)")
+    axs[1].set_xlabel("time (s)")
     figs["box_tracking_error"] = fig
 
     # --- 5. object impedance: desired wrench vs what the hands plan / apply ---
     if "box_w_des" in d:
         rows = (("F_x (N)", 0), ("F_y (N)", 1), ("M_z (N·m)", 2))
         fig, axs = plt.subplots(3, 1, sharex=True, figsize=(9, 6.5))
-        fig.suptitle("Wrench on the box (world frame): impedance w_des vs planned / measured hands")
+        fig.suptitle("Box Wrench: Desired vs Measured")
         for ax, (label, k) in zip(axs, rows):
             stance_shading(ax, t, st)
             ax.plot(t, d["box_w_meas"][:, k], color=INK, lw=0.8, alpha=0.6, label="measured at hands")
-            ax.plot(t, d["box_w_planned"][:, k], "--", color=C_LEFT, lw=1.2, label="planned (engaged hands)")
-            ax.plot(t, d["box_w_des"][:, k], color=C_RIGHT, label="impedance w_des")
-            if "box_w_grasp" in d:
-                ax.plot(t, d["box_w_grasp"][:, k], ":", color=C_3, lw=1.6, label="achievable G f")
+            ax.plot(t, d["box_w_des"][:, k], color=C_RIGHT, label="desired (from impedance controller)")
             ax.set_ylabel(label)
         axs[0].legend(loc="upper right", ncol=4)
         axs[-1].set_xlabel("time (s)")
@@ -164,11 +167,14 @@ def main():
 
     for fig in figs.values():
         fig.tight_layout()
-    if args.save:
-        out = os.path.splitext(args.log)[0]
+    if not args.no_save:
+        out_dir = args.out or os.path.join(os.path.dirname(args.log), "plots")
+        os.makedirs(out_dir, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(args.log))[0]
         for name, fig in figs.items():
-            fig.savefig(f"{out}_{name}.png", dpi=150)
-            print(f"wrote {out}_{name}.png")
+            path = os.path.join(out_dir, f"{stem}_{name}.png")
+            fig.savefig(path, dpi=150)
+            print(f"wrote {path}")
     plt.show()
 
 
