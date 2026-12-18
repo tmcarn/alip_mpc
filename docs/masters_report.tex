@@ -1,0 +1,660 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{times}
+
+% numbers option provides compact numerical references in the text.
+\usepackage[numbers]{natbib}
+\usepackage{multicol}
+\usepackage[bookmarks=true]{hyperref}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{bm}
+\usepackage{enumitem}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\newtheorem{assumption}{Assumption}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\x}{\bm{x}}
+\newcommand{\uu}{\bm{u}}
+\newcommand{\bU}{\bm{U}}
+\newcommand{\q}{\bm{q}}
+\newcommand{\qd}{\dot{\bm{q}}}
+\newcommand{\qdd}{\ddot{\bm{q}}}
+\newcommand{\btau}{\bm{\tau}}
+\newcommand{\blam}{\bm{\lambda}}
+\newcommand{\f}{\bm{f}}
+\newcommand{\p}{\bm{p}}
+\newcommand{\n}{\bm{n}}
+\newcommand{\cc}{\bm{c}}
+\newcommand{\J}{\bm{J}}
+\newcommand{\Rot}{\bm{R}}
+\newcommand{\I}{\bm{I}}
+\newcommand{\zero}{\bm{0}}
+\newcommand{\skewm}[1]{[#1]_\times}
+\newcommand{\code}[1]{\texttt{#1}}
+\DeclareMathOperator{\clip}{clip}
+\DeclareMathOperator{\wrap}{wrap}
+\DeclareMathOperator{\atantwo}{atan2}
+\DeclareMathOperator{\Log}{Log}
+
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+
+
+\pdfinfo{
+   /Author (Theo McArn, Riddhiman Laha, Seth Hutchinson)
+   /Title  (ALIP-MPC for Humanoid Loco-manipulation)
+   /Subject (Humanoid loco-manipulation)
+   /Keywords (Humanoid;Loco-manipulation;ALIP;MPC;Whole-body control)
+}
+
+\begin{document}
+
+% paper title
+\title{ALIP-MPC for Humanoid Loco-manipulation}
+
+\author{\authorblockN{Theo McArn}
+\authorblockA{Northeastern University}
+\and
+\authorblockN{Riddhiman Laha}
+\authorblockA{Northeastern University}
+\and
+\authorblockN{Seth Hutchinson}
+\authorblockA{Northeastern University}
+}
+
+\maketitle
+
+\begin{abstract}
+When humans push large, heavy objects, they step their feet back so that they can lean their body weight into the push. Common walking controllers, however, choose foot placements only to track a desired walking velocity. In this work, we develop an extensible footstep planner based on an augmented version of the ALIP (Angular Momentum Linear Inverted Pendulum) model, which chooses the footholds the robot needs in order to exert external forces on an object. As a result, a robot weighing only 14\,kg is able to push a 12\,kg box, with peak hand forces of nearly 100\,N.
+\end{abstract}
+
+\IEEEpeerreviewmaketitle
+
+\section{Introduction}
+For locomotion and loco-manipulation controllers, the footstep positions dictate the stability and capabilities of the robot. In addition to the positions, the forces exerted at these locations must also be determined. One way of solving this problem is nonlinear trajectory optimization over the foot positions and forces for the entire task horizon. While this may give the most optimal solution, the combinatorics, nonlinearity, and long task horizon make the optimization computationally expensive and sensitive to initial conditions. With specific approximations and other techniques, however, it is possible to plan a contact schedule and reference trajectory offline and use them as a tracking reference for an online controller. Examples of controllers that use this full-order offline optimization include \citet{sleiman_versatile_2023} and \citet{li_kinodynamic_2023}. The downsides of this method are the idle time required for offline planning and its brittleness to changes in the environment, since it relies on preplanned paths.
+
+Alternatively, instead of solving for the exact contact schedule with a full-order optimization, another prevalent technique is to use a reduced-order model to find viable foot positions. Because of their simplifying assumptions, these models have closed-form solutions that can be used to calculate foot positions directly. They include the Linear Inverted Pendulum (LIP), the Spring-Loaded Inverted Pendulum (SLIP), and the Angular Momentum Linear Inverted Pendulum (ALIP). These simplified models give closed-form expressions for the foot position needed to maintain a desired velocity: the Instantaneous Capture Point (ICP) for the LIP model, used in \citet{lee_integrating_2024}, and the Raibert heuristic for the SLIP model, used in \citet{raibert_legged_1986}. Beyond using the closed-form solution as a heuristic, the models can be linearized and used directly in a lightweight MPC, with the closed-form solution as the reference, which has the benefit of rejecting environmental disturbances and satisfying virtual and physical constraints. Examples of this technique include \citet{li_multi-contact_2023} and \citet{gibson_terrain-adaptive_2022}, the main inspiration for this project. Because these models are efficient and give a good heuristic for the optimal foot position, despite their low fidelity, the approximate foot positions are also often combined with learning-based approaches to guide learning and make reinforcement learning more data efficient. MPC-guided RL works include \citet{li_accelerating_2026} and \citet{lee_integrating_2024}. These approaches only consider the foot placement necessary to maintain a desired velocity, even in loco-manipulation work such as \citet{li_accelerating_2026}.
+
+However, when pushing an object, the goal of the humanoid is not to maintain a constant velocity, but to maintain a constant force on the object. As a result, in the context of loco-manipulation, these traditional foot placement equations do not leverage the mass of the robot to apply the forces needed to push the box.
+
+To map desired pushing forces to the necessary footsteps, we have developed an augmented version of the ALIP model that includes not only the moments that result from the foot contacts, but also the moments that result from the hands contacting the object with the desired force. By including these desired forces in the reference trajectory, the robot takes a stance that is able to oppose these forces and can therefore apply more force to the box. As shown in Figure~\ref{fig:snapshot}, the robot's feet are positioned behind its CoM so that it can leverage its weight to push the box forward.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\linewidth]{asset/overview.png}
+    \caption{Overview of the robot, its posture, and the task of interest. The robot has 18 actuated degrees of freedom (DoF) plus a 6-DoF floating base.}
+    \label{fig:snapshot}
+\end{figure}
+
+
+\section{System Overview}
+The high-level controller architecture is shown in Figure~\ref{fig:blockdiagram}. The controller consists of three main components: the pushing controller, the walking controller, and the whole-body controller.
+\subsection{Pushing Controller} The pushing controller uses an object-level impedance law to determine the wrench that must be applied to the box to move it toward the goal pose. This wrench is then converted to desired hand forces, based on where the hand contacts are relative to the box's CoM. A depth admittance controller then uses closed-loop force feedback to determine how deep the hands should push into the box to achieve the desired force.
+
+\subsection{Walking Controller}
+The next footstep position is found by solving a QP-MPC problem that tracks a reference state trajectory, generated from the desired walking velocity as well as the desired hand forces from the pushing controller. This footstep target is then fed into a trajectory planner, which derives smooth reference trajectories for the foot and torso to follow.
+
+\subsection{Whole-Body Controller}
+Lastly, to convert these low-level task-space references into realizable joint torques for the actuators, a QP-based whole-body controller weighs each task and generates the joint torques that minimize the weighted error between the tasks and the true motion.
+
+\begin{figure*}[htbp]
+    \centering
+    \includegraphics[width=\linewidth]{asset/ControllerOverview.png}
+    \caption{Solid arrows run every control tick; gray dashed lines are what the simulation feeds back. The red dashed line is the coupling: the push the hands are about to apply enters the footstep planner as an external torque, so the robot leans into the box.}
+    \label{fig:blockdiagram}
+\end{figure*}
+
+\section{Walking Controller}
+\label{sec:ALIP}
+
+\subsection{ALIP Model}
+The ALIP state is
+\begin{equation}
+  \bm{x}=\begin{bmatrix}x_c & y_c & L_x & L_y\end{bmatrix}^\top,
+\end{equation}
+where $(x_c,y_c)$ is the horizontal CoM position relative to the stance foot and
+$\bm L_c=(L_x,L_y)$ is the horizontal angular momentum about the contact point:
+\begin{equation}
+  \bm L_{c}=\bm L_{G}+\bm r\times m\,\dot{\bm p}_{G},\qquad \bm r=\bm p_{G}-\bm p_{st},
+  \label{eq:Lcontact}
+\end{equation}
+where $\bm L_G$ is the centroidal angular momentum, $\bm p_G$ is the position of the CoM in the world frame, and $\bm p_{st}$ is the position of the stance foot. Both $\bm r$ and $\bm L_c$
+are expressed in the stance frame $\mathcal S$ (aligned with the stance foot's yaw) by rotating them with $R_{st}^\top$.
+
+\begin{assumption}
+    \begin{enumerate}[label=(\roman*)]
+        \item The CoM height is constant, $z_G \equiv z_H$.
+        \item The stance contact is a point: the contact applies no moment, and there are no other external forces.
+        \item $\bm L_G$ is neglected when calculating $\bm L_c$.
+    \end{enumerate}
+\end{assumption}
+
+
+Under Assumption (ii), the angular momentum balance about the contact point is exactly
+\begin{equation}
+    \dot{\bm L}_c=\bm r\times \bm f=
+    \begin{bmatrix}
+        x_c\\
+        y_c\\
+        z_H
+    \end{bmatrix} \times
+    \begin{bmatrix}
+        0 \\
+        0 \\
+        -mg
+    \end{bmatrix}=
+    \begin{bmatrix}
+        -mg y_c \\
+        mg x_c \\
+        0
+    \end{bmatrix}.
+    \label{eq:dynamics}
+\end{equation}
+Under Assumptions (i) and (iii), Equation~\eqref{eq:Lcontact} gives
+\begin{equation}
+    \bm L_c\approx \begin{bmatrix}
+        x_c\\
+        y_c\\
+        z_H
+    \end{bmatrix}
+    \times
+    m \begin{bmatrix}
+        \dot x_c \\
+        \dot y_c \\
+        0
+    \end{bmatrix}.
+\end{equation}
+Solving for $\dot x_c$ and $\dot y_c$, we get
+\begin{equation}
+    \dot x_c = \frac{L_y}{mz_H}, \qquad \dot y_c = -\frac{L_x}{mz_H}.
+    \label{eq:kinematic}
+\end{equation}
+
+Together, Equations~\eqref{eq:dynamics} and \eqref{eq:kinematic} give the linear system
+\begin{equation}
+  \dot{\bm x}=A\bm x,\qquad
+  A=\begin{bmatrix}
+  0 & 0 & 0 & \frac{1}{m z_H}\\
+  0 & 0 & -\frac{1}{m z_H} & 0\\
+  0 & -mg & 0 & 0\\
+  mg & 0 & 0 & 0
+  \end{bmatrix}.
+  \label{eq:alipA}
+\end{equation}
+The sagittal pair $(x_c,L_y)$ and the lateral pair $(y_c,L_x)$ decouple. Solving this set of ordinary differential equations, the sagittal flow has the form
+\begin{equation}
+  \begin{bmatrix}x_c(t)\\L_y(t)\end{bmatrix}=
+  \begin{bmatrix}\cosh\ell t & \frac{\sinh\ell t}{m z_H\ell}\\ m z_H\ell\sinh\ell t & \cosh\ell t\end{bmatrix}
+  \begin{bmatrix}x_c(0)\\L_y(0)\end{bmatrix},
+  \label{eq:sagflow}
+\end{equation}
+where $\ell=\sqrt{g/z_H}$, and the lateral flow has the same form, with the signs of the off-diagonal terms flipped:
+\begin{equation}
+  \begin{bmatrix}y_c(t)\\L_x(t)\end{bmatrix}=
+  \begin{bmatrix}\cosh\ell t & -\frac{\sinh\ell t}{m z_H\ell}\\ -m z_H\ell\sinh\ell t & \cosh\ell t\end{bmatrix}
+  \begin{bmatrix}y_c(0)\\L_x(0)\end{bmatrix}.
+  \label{eq:latflow}
+\end{equation}
+
+\subsection{Step-to-Step Mapping}
+By fixing the step duration $T_s$, we can discretize the dynamics within a step:
+\begin{equation}
+    A_d=e^{AT_s}.
+    \label{eq:disc_dynamics}
+\end{equation}
+At touchdown, the swing foot lands at $\bm u=\begin{bmatrix} u_x & u_y\end{bmatrix}^\top$ relative to the old stance foot (in $\mathcal S$).
+Under the point-contact, no-impulse assumption, $\bm L_c$ is continuous at impact, so the angular momentum is unchanged, while the CoM position is now measured from the new stance foot:
+\begin{equation}
+  \bm x^+=\bm x^-+B\bm u,\qquad B=\begin{bmatrix}-\bm I_2\\ \bm 0_{2\times2}\end{bmatrix}.
+  \label{eq:impact}
+\end{equation}
+
+Combining Equations~\eqref{eq:disc_dynamics} and \eqref{eq:impact}, we get the step-to-step system
+\begin{equation}
+  \bm x_{k+1}=A_d\bm x_k+B\bm u_k.
+  \label{eq:dstep}
+\end{equation}
+
+\subsection{Horizon Prediction}
+For a prediction horizon of $H$ footsteps, the inputs and states are stacked into
+$\bm U=(\bm u_0,\dots,\bm u_{H-1})\in \mathbb{R}^{2H}$ and $\bm X=(\bm x_1,\dots,\bm x_H)\in\mathbb{R}^{4H}$. Iterating
+\eqref{eq:dstep} gives
+\begin{equation}
+  \bm X=\Phi\,\bm x_0+\Gamma\,\bm U,
+\end{equation}
+\begin{equation}
+  \Phi=\begin{bmatrix}A_d\\A_d^2\\ \vdots\\ A_d^H\end{bmatrix},\quad
+  \Gamma_{ij}=\begin{cases}A_d^{\,i-j}B & j\le i\\ 0 & j>i\end{cases}
+  \quad(i,j=0,\dots,H-1).
+  \label{eq:stack}
+\end{equation}
+
+\subsection{QP-MPC Formulation}
+With the dynamics defined, we formulate the optimization as a quadratic program (QP) that minimizes the state tracking error as well as the control effort:
+\begin{equation}
+\begin{aligned}
+  \min_{\bm U}\ \ & (\bm X-\bm X_{ref})^\top Q\,(\bm X-\bm X_{ref})+r\,\|\bm U\|^2\\
+  \text{s.t.}\ \ & \bm X=\Phi\,\bm x_0+\Gamma\,\bm U, \\
+  & -\bar u\le u_{x,k}\le\bar u,\\
+  & -\sigma_k\,u_{y,k}\in[\,w_{\min},\ \bar u\,],
+\end{aligned}
+\label{eq:mpcqp}
+\end{equation}
+where $Q$ is the weight on the state tracking error and $r$ is the weight on large control inputs (step lengths).
+The constraints bound the maximum step length $\bar u$ relative to the stance foot.
+An additional constraint sets a minimum step width $w_{\min}$, so that the swing foot does not collide with the stance foot.
+Here $\sigma_k\in\{+1,-1\}$ is the side (right or left) of the foot that lands at step $k$; it alternates every step, $\sigma_k=\sigma_0(-1)^k$, so the bound on the step width switches sides with the gait.
+Substituting \eqref{eq:stack} gives a dense QP in $\bm U$:
+\begin{equation}
+  P=2(\Gamma^\top Q\Gamma+r\bm I),\qquad \bm q=2\Gamma^\top Q\,(\Phi\bm x_0-\bm X_{ref}).
+\end{equation}
+
+$P$ and $\bm q$ are scaled by $\max|P_{ij}|$ before solving to improve numerical conditioning, and only $\bm u_0$ is applied. The
+ridge term $0 < r \ll 1$ is required to keep $P$ positive definite: $Q$ only penalizes the states, and the last footstep in the horizon has little effect on them.
+
+\subsection{Reference Orbits}\label{sec:orbit}
+\paragraph{Sagittal reference orbit} A periodic reference orbit for the ALIP state is generated with $L_y(0)=L_y(T_s)=L^\star$ and
+$x_c(0)=-x_c(T_s)$, which gives a symmetric gait. Substituting into \eqref{eq:sagflow}:
+\begin{equation}
+    x_c(T_s) = -\cosh(\ell T_s)\,x_c(T_s) + \frac{\sinh(\ell T_s)}{m z_H\ell}L^\star,
+\end{equation}
+which simplifies to
+\begin{equation}
+   x_c^{des}=\frac{\tanh(\ell T_s/2)}{m z_H\ell}\,L^\star,
+  \label{eq:xcorbit}
+\end{equation}
+where $L^\star=L_{y}^{des}=m z_H v_x$, with $v_x$ the commanded forward speed in $\mathcal S$.
+\paragraph{Lateral reference orbit} For step width $W$ and stance side $\sigma$ ($+1$ right, $-1$ left),
+the zero-net-velocity lateral orbit is
+\begin{equation}
+  y_{c}^{des}=\tfrac12\sigma W,\qquad L_{x}^{des}=\tfrac12\sigma\,m z_H\ell W\tanh(\ell T_s/2).
+  \label{eq:latorbit}
+\end{equation}
+A lateral speed command $v_y$ adds the constant offset $-m z_H v_y$ to $L_{x}^{des}$. The full reference is
+\begin{equation}
+    \bm X_{ref} = \begin{bmatrix}
+        \bm x_{ref,0}\\
+        \bm x_{ref,1}\\
+        \vdots\\
+        \bm x_{ref,H-1}
+\end{bmatrix},
+\end{equation}
+where each block is the reference for the state just after touchdown $k$:
+\begin{equation}
+  \bm x_{ref,k}=\begin{bmatrix}x_c^{des}\\ y_{c}^{des}(\sigma_k)\\ L_{x}^{des}(\sigma_k)-m z_H v_y\\ m z_H v_x\end{bmatrix}.
+\end{equation}
+Since each block is measured from the new stance foot, the stance side of block $k$ is the side $\sigma_k=\sigma_0(-1)^k$ of the foot that lands at step $k$.
+
+This is the reference used in \eqref{eq:mpcqp} to solve for the next step position $\bm u_0$.
+
+\section{Augmented ALIP-MPC}
+\label{sec:augALIP}
+\citet{gibson_terrain-adaptive_2022} focused solely on locomotion; the goal of this project is to extend their controller to loco-manipulation.
+Naturally, this means that other contact forces act on the robot in addition to the ground reaction forces.
+
+To remain stable under these additional forces, the controller must account for them both in the forward dynamics of the ALIP model
+and in the reference trajectories, which must counteract them.
+
+\subsection{Augmented Dynamics}
+
+The box exerts forces $\bm f_h$ on the robot's hands at points $\bm c_h$ ($h\in\{r,l\}$). These forces produce a moment about the stance foot:
+\begin{equation}
+  \bm \tau=\sum_h(\bm c_h-\bm p_{st})\times\bm f_h.
+  \label{eq:pushtau}
+\end{equation}
+This moment directly changes the rate of change of the robot's angular momentum about the stance foot.
+Since the feet are modeled as point contacts, the yaw moment is not modeled, and only the horizontal components $\bm\tau=(\tau_x,\tau_y)$ enter the planar ALIP:
+\begin{equation}
+  \dot{\bm x}=A\bm x+E\bm \tau,\qquad E=\begin{bmatrix}\bm 0_{2\times2}\\ \bm I_2\end{bmatrix}.
+  \label{eq:affine}
+\end{equation}
+\begin{assumption}\label{as:consttau}
+We assume $\bm \tau$ is constant over each step and over the horizon. It is evaluated with the planned (desired) hand forces
+and contact points (Section~\ref{sec:pushing}).
+\end{assumption}
+
+\subsection{Augmented Discretization}
+The augmented system \eqref{eq:affine} can be discretized just like the original system:
+\begin{equation}
+  \exp\!\left(\begin{bmatrix}A&E\\ \bm 0&\bm 0\end{bmatrix}t\right)=
+  \begin{bmatrix}e^{At}&\Gamma_t\\ \bm 0&\bm I\end{bmatrix},\qquad \Gamma_t=\int_0^t e^{As}\,ds\,E.
+  \label{eq:discretized}
+\end{equation}
+
+Combining this external force term with the step-to-step map $B$, we get the modified discrete system
+\begin{equation}
+    \bm x_{k+1}=A_d\bm x_k+B\bm u_k+\bm d_F, \qquad \bm d_F=\Gamma_{T_s}\bm \tau.
+\end{equation}
+
+Similarly, stacking the discrete rollout over a horizon of $H$ footsteps gives
+\begin{equation}
+    \bm X=\Phi\bm x_0+\Gamma\bm U+\bm D_F, \qquad \bm D_F=\begin{bmatrix}\bm d_F\\ A_d\bm d_F+\bm d_F\\ \vdots\\ \sum_{k=0}^{H-1}A_d^k\bm d_F\end{bmatrix}.
+\end{equation}
+
+\subsection{Orbit Shift}\label{sec:shift}
+In addition to changing the forward dynamics to account for the additional forces,
+the generated reference orbit must also counteract them.
+The affine system \eqref{eq:affine} has the equilibrium $\bar{\bm x}$ with $A\bar{\bm x}+E\bm \tau=0$:
+\begin{equation}
+  \bar L_x=\bar L_y=0, \qquad \bar x_c=-\frac{\tau_y}{mg}, \qquad \bar y_c=\frac{\tau_x}{mg}.
+\end{equation}
+In the shifted coordinates $\tilde{\bm x}=\bm x-\bar{\bm x}$, the flow is the unforced ALIP:
+\begin{equation}
+    \dot{\tilde{\bm x}} = \dot{\bm x} = A\bm x + E\bm\tau = A(\bm x - \bar{\bm x}) + \underbrace{(A\bar{\bm x} + E\bm\tau)}_{=\,0} = A\tilde{\bm x}.
+\end{equation}
+This shows that within a step, every unforced orbit maps to a forced orbit translated by $(\bar x_c,\bar y_c)$.
+
+Therefore, to counteract the push force, we simply add the equilibrium $\bar{\bm x}$ to the reference:
+\begin{equation}
+  \bm x^{aug}_{ref,k}= \bm x_{ref,k} + \bar{\bm x} =\begin{bmatrix}x_c^{des} - \frac{\tau_y}{mg}\\ y_{c}^{des}(\sigma_k) + \frac{\tau_x}{mg}\\ L_{x}^{des}(\sigma_k)-m z_H v_y\\ m z_H v_x\end{bmatrix}.
+\end{equation}
+For a forward push, the box pushes back on the hands above the stance foot, so $\tau_y<0$ and the reference CoM moves ahead of the stance foot: the robot leans into the box.
+
+\section{Pushing Controller}
+\label{sec:pushing}
+
+\subsection{Object-Level Impedance Controller}
+To move the box to the desired subgoal, we need to actively control the force that each hand applies, based on the current and goal poses of the box.
+We close the loop on the commanded pushing force with an object-level impedance controller, which determines the wrench needed to bring the object to its goal pose. The desired wrench is modeled as a second-order mass-spring-damper system whose state is the position and velocity error between the current and desired box states.
+
+The box moves in the plane, so its pose is $\bm x_b=(x_b,y_b,\psi_b)$ and its velocity is
+$\dot{\bm x}_b=(\dot{x}_b, \dot{y}_b, \omega_{b,z})$. The desired wrench on the box is a spring-damper plus a feedforward term that counteracts floor friction:
+\begin{equation}
+  \bm w_b^{des}=K_b\,(\bm x_b^{sg}-\bm x_b)-D_b\,\dot{\bm x}_b+\hat{\bm w}_{fr},
+  \qquad K_b,D_b\in\R^{3\times3},
+  \label{eq:objimp}
+\end{equation}
+where $\hat{\bm w}_{fr}$ is a feedforward estimate of floor friction ($\hat\mu_b\hat m_b g$, directed toward the subgoal).
+
+As a second-order system, it is specified by a damping ratio $\zeta$ and a natural frequency $\omega_n$.
+Given the unilateral contact (the robot cannot pull the box back), it is important that the impedance controller does not overshoot the target. Therefore, we make the system critically damped ($\zeta = 1$). Its error then decays as $(1+\omega_n t)\,e^{-\omega_n t}$, so the time to settle within 2\% of the target is
+\begin{equation}
+    t_{set} \approx \frac{5.8}{\omega_n},
+\end{equation}
+and the natural frequency follows from the desired settling time. We use $\omega_n = 3$\,rad/s ($t_{set}\approx 1.9$\,s).
+
+Given $\zeta$, $\omega_n$ and the box mass matrix $M_b$, the gains $K_b$ and $D_b$ follow directly:
+\begin{equation}
+    M_b =
+    \begin{bmatrix}
+        m_b & 0 & 0 \\
+        0 & m_b & 0 \\
+        0 & 0 & I_b \\
+    \end{bmatrix},
+\end{equation}
+\begin{equation}
+    K_b = \omega_n^2 M_b, \qquad D_b = 2\zeta \omega_n M_b.
+\end{equation}
+
+\subsection{Grasp Matrix and Force Distribution}
+To convert the desired wrench from the object-level impedance controller into hand forces that the robot can command, we use the grasp matrix.
+With $\bm r_h$ the vector from the box center to the contact point of hand $h$, the planar grasp matrix $G$ maps the stacked horizontal forces that the hands apply to the box,
+$\f^b=(f^b_{r,x},f^b_{r,y},f^b_{l,x},f^b_{l,y})$, to the wrench $\bm w_b=(F_x,F_y,M_z)$ at the box center (point contacts transmit forces only):
+\begin{equation}
+  \bm w_b=G\,\f^b,\qquad
+  G=\begin{bmatrix}1 & 0 & 1 & 0\\ 0 & 1 & 0 & 1\\ -r_{r,y} & r_{r,x} & -r_{l,y} & r_{l,x}\end{bmatrix}.
+\end{equation}
+
+\paragraph{Unilateral and friction cone constraints} Because of the unilateral and friction cone constraints, and because $G$ can be rank deficient, we cannot simply invert $G$ to solve for $\f^b$. Instead, we solve a small QP for the smallest forces that produce the desired wrench while satisfying these constraints:
+\begin{equation}
+\begin{aligned}
+  \f^{b\star}=\operatorname*{arg\,min}_{\f^b\in\R^{2N}}\quad
+    & \big\|G\f^b-\bm w_b^{des}\big\|^2_W+\epsilon\big\|\f^b\big\|^2\\
+  \text{s.t.}\quad
+    & f_{\min}\le f_{n,h}\le f_{\max}, && h=1,\dots,N,\\
+    & |f_{t,h}|\le \hat\mu_h f_{n,h}, && h=1,\dots,N,
+\end{aligned}
+\end{equation}
+where $f_{n,h}$ and $f_{t,h}$ are the components of hand $h$'s force along the inward face normal and along the face, and $N=2$. In our implementation, the hands push along the face normal only ($f_{t,h}=0$), so the problem reduces to a bounded least-squares problem in the $N$ normal forces.
+
+\subsection{Push Force Regulation by Depth Admittance}
+\label{sec:depth_admittance}
+
+The grasp map assigns each hand $h$ a normal push force set-point $F_h^{des}\ge0$. The hand
+tasks of the WBC are position tasks, so this force is applied indirectly. Each hand target is
+placed a depth $d_h$ behind its contact point on the box face, where the box prevents the hand
+from reaching it. The hand task and the soft contact then behave like a spring, and the hand
+presses harder the deeper its target lies. The depth is adjusted from the measured contact
+force until that force matches the set-point. This is admittance control: a force error is
+turned into a position command.
+
+\paragraph{Hand targets}
+Let $\bm c_h$ be the contact point and $\bm n_h$ the outward face normal of hand $h$, both in
+the box frame, and let $(\p_b,\Rot_b,\dot\p_b,\bm\omega_b)$ be the box pose and twist. The
+hand target is rigidly attached to the box, so it moves and rotates with it:
+
+\begin{equation}
+\begin{aligned}
+  \p_h^{\text{des}} &= \p_b + \Rot_b\,\tilde{\bm c}_h, \\
+  \dot{\p}_h^{\text{des}} &= \dot{\p}_b + \bm{\omega}_b \times \Rot_b\,\tilde{\bm c}_h, \\
+  \tilde{\bm c}_h &= \bm{c}_h - d_h\,\bm{n}_h.
+\end{aligned}
+\label{eq:handtarget}
+\end{equation}
+
+These are the references of the hand position tasks in Table~\ref{tab:wbc_tasks}.
+
+\paragraph{Admittance law}
+The measured contact force $\f_h^{meas}$ (the force on the robot, in the world frame)
+is projected onto the outward normal and low-pass filtered to remove contact chatter, giving $\hat F_h$.
+The depth combines a feedforward term from an assumed contact stiffness $K_{est}$ with a PI
+correction on the force error $e_h=F_h^{des}-\hat F_h$:
+\begin{equation}
+  d_h=\operatorname{clip}_{[0,\,d_{max}]}\!\Big(\frac{F_h^{des}}{K_{est}}+k_p\,e_h+k_i\!\int e_h\,dt\Big).
+\label{eq:depthlaw}
+\end{equation}
+The feedforward term inverts a spring model $F=Kd$. It places the hand near the right depth at
+once and follows changes in $F_h^{des}$ without lag. The integral corrects the error in
+$K_{est}$, since the true lumped stiffness of the hand task and contact is unknown. The
+integral is frozen while the depth is clamped, to prevent integral windup.
+
+The parameters and gains of the depth admittance controller are listed in Table~\ref{tab:depth_admittance} in the Appendix.
+
+Lastly, these hand references are fed into the whole-body controller to be tracked.
+
+\section{Whole-Body Control}
+\subsection{Trajectory Planning}
+While the pushing controller outputs hand position references at every control tick, the MPC solver only outputs discrete target footstep locations, not trajectories. We still must define a trajectory that
+takes the foot from its current position to its target position. The same is true for the torso and foot orientations.
+\paragraph{Swing foot trajectory}
+To generate a smooth trajectory for the swing foot, we use a cosine-blended $x$-$y$ interpolation,
+so that the horizontal velocity of the swing foot is zero at liftoff and touchdown, which reduces slipping at contact.
+The height of the foot follows a separate half-sine profile with a maximum clearance of $h_{cl}$.
+Both are parameterized by $s=\clip(t/T_s,0,1)$, where $s=0$ at liftoff and $s=1$ at touchdown,
+with $\beta(s)=\tfrac12(1-\cos\pi s)$:
+\begin{align}
+  \bm{p}_{sw,xy}(t)&=(1-\beta)\bm{p}^0_{xy}+\beta\,\bm{p}^{*}_{xy}, \\
+  \dot{\bm{p}}_{sw,xy}(t)&=\tfrac{\pi}{2T_s}\sin(\pi s)\,(\bm{p}^*_{xy}-\bm{p}^0_{xy}),\\
+  p_{sw,z}(t)&=p^0_z+h_{cl}\sin\pi s, \\
+  \dot p_{sw,z}(t)&=\tfrac{\pi h_{cl}}{T_s}\cos\pi s.
+\end{align}
+The swing foot yaw uses the same $\beta$, so $\dot\psi_{sw}(T_s)=0$.
+\paragraph{Torso yaw} The torso yaw follows a linear ramp, with constant $\dot\psi_{torso}$, from the measured yaw at impact to $\psi_{frame}+\tfrac12\Delta\psi$.
+
+\subsection{PD Tracking}
+The WBC tracks task-space accelerations, not positions directly.
+As a result, PD controllers generate the desired acceleration of each task from its position and velocity errors.
+
+One advantage of this is that the stiffness and damping of each task can be tuned independently. The swing foot
+must react quickly to maintain stability, so it has a higher stiffness and lower damping ratio than the torso orientation task, which should move when necessary but without large, jerky motions.
+
+\subsection{Whole-Body Controller}
+To turn the task-space accelerations into joint torques that the robot's actuators can realize, we use a whole-body controller.
+It solves a second QP for the joint accelerations $\qdd$ and contact forces $\blam$ at every control tick.
+Lastly, $\qdd$ and $\blam$ are substituted into the full-order equations of motion \eqref{eq:fbdyn} to solve for $\btau$.
+
+Since there are multiple desired task-space accelerations, the objective is a weighted sum of the task errors, with
+larger weights on the more critical tasks, such as swing-foot placement and stance-foot orientation.
+
+Constraints are also added to ensure that the torque limits, the no-slip stance contact, and the friction cone are satisfied.
+
+\subsection{Dynamics with Known Hand Forces}
+\begin{equation}
+  M(\q)\qdd+\bm h(\q,\qd)=S^\top\btau+\J_{st}^\top\blam+\sum_{h}\J_h^\top\f_h,
+  \label{eq:fbdyn}
+\end{equation}
+where $S=[\zero\ \I]$ selects the actuated joints, $\J_{st},\J_h\in\R^{3\times n_v}$ are the
+linear Jacobians of the stance foot and hands, $\blam\in\R^3$ is the stance
+contact force (point contact, world frame), and $\f_h$ are the \emph{planned} hand forces on the robot
+(Section~\ref{sec:pushing}; zero when a hand is not engaged).
+
+\subsection{QP Formulation}
+The decision variable is $\bm z=(\qdd,\blam)\in\R^{n_v+3}$:
+\begin{equation}
+\begin{aligned}
+  \min_{\bm z}\ \ & \sum_{i} w_i\,\big\|\J_i\qdd+\dot\J_i\qd-\bm a_i^{des}\big\|^2+w_{reg}\|\qdd\|^2+\epsilon\|\blam\|^2\\
+  \text{s.t.}\ \ & M_{f}\qdd-\J_{st,f}^\top\blam=-\bm h_f+\textstyle\sum_h\J_{h,f}^\top\f_h
+     \quad \text{(unactuated dyn.)}\\
+  & \J_{st}\qdd+\dot\J_{st}\qd=\zero \quad \text{(stance foot fixed)}\\
+  & \lambda_z\ge0,\quad |\lambda_x|,|\lambda_y|\le\tfrac{\mu}{\sqrt2}\lambda_z  \quad  \text{(friction pyramid)}\\
+  & \big|M_a\qdd+\bm h_a-\J_{st,a}^\top\blam-\textstyle\sum_h\J_{h,a}^\top\f_h\big|\le\btau_{\max} \quad \text{(torque lim.)}
+\end{aligned}
+\label{eq:wbcqp}
+\end{equation}
+The subscripts $f$ and $a$ denote the first $6$ and the last $n_v-6$ rows (or columns of $\J$).
+The inner pyramid with $\mu/\sqrt2$ is a conservative inscribed approximation of the friction cone. The torques are recovered
+from the actuated rows:
+\begin{equation}
+  \btau=\big[M\qdd^\star+\bm h-\J_{st}^\top\blam^\star-\textstyle\sum_h\J_h^\top\f_h\big]_a .
+\end{equation}
+Because only the floating-base rows are imposed as constraints, every $\qdd$ in the feasible set is
+dynamically consistent for some $\btau$, and the torque-limit rows ensure that $\btau$ is admissible.
+
+The tasks are swing-foot position and orientation, stance-foot orientation, torso
+orientation, CoM height, arm posture, and the
+position of each hand. The weights, PD gains, and error signal of each task are listed in Table~\ref{tab:wbc_tasks}.
+
+
+\section{Results}
+\subsection{Augmented ALIP-MPC Footstep Planner}
+Figure~\ref{fig:alip_comparison} compares the original ALIP-MPC planner, which only models the reaction forces at the feet, with the augmented ALIP-MPC planner, which also accounts for the external forces exerted on the hands. With the augmented planner, the footholds are placed behind the CoM, creating a moment about the stance foot that cancels the opposing moment from the push force on the hands. This change in stance allows more force to be transmitted horizontally into the box, so that it can overcome the box's friction and inertia and accelerate it forward.
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\linewidth]{asset/alip_mpc_rollout.png}
+    \caption{Comparison of the ALIP planner (Section~\ref{sec:ALIP}) and the augmented ALIP planner (Section~\ref{sec:augALIP}).}
+    \label{fig:alip_comparison}
+\end{figure}
+
+\subsection{Force References and Force Tracking}
+Figure~\ref{fig:force tracking} compares the desired box wrench from the object-level impedance controller with the wrench actually delivered by the hands. It shows that the conversion from desired wrench to desired hand forces, the depth admittance controller, and the whole-body controller together realize the desired forces. The applied force is noisy and oscillates with the walking gait, but overall the desired box wrench is tracked well.
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\linewidth]{asset/run_box_wrench.png}
+    \caption{The desired box wrench from the object-level impedance controller \eqref{eq:objimp} versus the actual box wrench, computed from the force measured at each hand (12\,kg box).}
+    \label{fig:force tracking}
+\end{figure}
+
+\subsection{Whole-Body Controller}
+Figure~\ref{fig:joint torques} shows the joint torques computed by the whole-body controller. Most of the effort required to push the box comes from the leg joints rather than the arms, similar to how humans push heavy objects. All of the torques stay within the robot's $\pm 200$\,N\,m torque limits.
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\linewidth]{asset/run_joint_torques.png}
+    \caption{Joint torques computed by the whole-body controller (12\,kg box).}
+    \label{fig:joint torques}
+\end{figure}
+
+\subsection{Box Position Tracking}
+While Figures~\ref{fig:alip_comparison}--\ref{fig:joint torques} show the task of pushing a 12\,kg box, we also ran tests with boxes of different masses. These tests showed that heavier boxes were more stable during pushing and had lower tracking error. Figures~\ref{fig:box tracking} and \ref{fig:box tracking rmse} show how the behavior differs with box mass.
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\linewidth]{asset/mass_study_tracking.png}
+    \caption{Box tracking error over time for boxes of different masses.}
+    \label{fig:box tracking}
+\end{figure}
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\linewidth]{asset/mass_study.png}
+    \caption{Tracking metrics for boxes of different masses, scored up to the moment the box first passes the goal $x$ position.}
+    \label{fig:box tracking rmse}
+\end{figure}
+
+This behavior is expected: heavier boxes have more inertia, so they are less affected by external disturbances than lighter boxes. Errors in the force applied to the box are therefore filtered out more for heavier boxes, which results in smoother tracking.
+
+
+\section{Conclusion}
+In this project, we developed a model-based loco-manipulation controller for humanoids that is able to push a box weighing up to 12\,kg along the ground to a desired final pose. It exerts almost 100\,N of force with each hand during peak box acceleration, and a steady force of about 30\,N with each hand to overcome sliding friction and maintain velocity. Although the robot weighs only 14\,kg itself, it is able to apply such a large horizontal force because of the foot placement chosen by the augmented ALIP-MPC footstep planner. By placing the feet behind the center of mass, the robot counteracts the reaction moment from pushing the box, which allows it to exert more force without tipping backwards.
+
+Because this controller uses the reduced-order ALIP model for foot placement, no computationally heavy optimization is needed. The controller can therefore run online without any preplanning and can react to changes in the environment, such as a change in object mass or floor friction.
+Despite running online, it is able to reason about the stance needed to counteract the pushing forces, much as a full-order model would by optimizing over the full dynamics.
+
+However, this architecture also has inherent downsides and limitations. One of the main limitations is the number of tuning parameters and the controller's sensitivity to them. Because the controller has many levels and signals cascade from one level to the next, the system is difficult to tune and must be fully retuned for a different robot platform.
+
+Another downside is the rigid structure of the controller. As with other controllers that use a reduced-order model, parameters such as the gait schedule and the hand contact positions are fixed in the MPC formulation and cannot be adjusted or solved for online. This is why the robot continuously takes small periodic steps, even when it would be better to stay in double support.
+
+Additionally, the hand contact points on the box must be predefined. This architecture cannot reason about the best hand placement; that would be the responsibility of a higher-level planner.
+
+
+\section{Future Work}
+There are a few critical improvements and extensions that will be made to this controller.
+
+Primarily, the controller should be able to move the box to an arbitrary pose, rather than only pushing it forward. However, because the contact is non-prehensile, the hands cannot exert a force tangential to the box face. As a result, moving the box to an arbitrary pose can be modeled with unicycle kinematics, which can generate a reference trajectory that the robot can track with only forward and steering forces and no lateral forces. We explored using cubic splines to generate trajectories that satisfy this constraint, but the results so far are unsatisfactory.
+
+Another extension would be a high-level planner that supplies contact positions and object-level subgoals for this lower-level controller to track. Currently, the controller can move an object to a desired goal pose given predefined contact positions. With a higher-level planner that could reason about longer-horizon tasks, with multiple object subgoals and changing hand contact positions, the system would be much more capable. This extension is inspired by the work of \citet{xie_where_2026}.
+
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\appendix
+\begin{table}[htbp]
+  \centering
+  \caption{Physical Parameters of the Robot and Environment}
+  \label{tab:phys_params}
+  \begin{tabular}{ll}
+    \toprule
+    Symbol & Value \\
+    \midrule
+    $m$ & 14.0\,kg \\
+    $z_H$ & 1.23\,m \\
+    $T_s$ & 0.30\,s \\
+    $\ell = \sqrt{g/z_H}$ & 2.824\,s$^{-1}$ \\
+    $H$ & 4 \\
+    $W$ & 0.20\,m \\
+    $T_r$, freeze & 4\,ms, $0.85T_s$ \\
+    $\mu$ (foot) & 1.0 \\
+    $m_b$, $\mu_b$ & 12\,kg, 0.5 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+
+\begin{table}[htbp]
+  \centering
+  \caption{Depth Admittance Parameters}
+  \label{tab:depth_admittance}
+  \begin{tabular}{lll}
+    \toprule
+    Parameter & Symbol & Value\\
+    \midrule
+    Assumed contact stiffness & $K_{est}$ & 500 N/m\\
+    Proportional gain & $k_p$ & $5\times10^{-4}$ m/N\\
+    Integral gain & $k_i$ & 0.05 m/(N\,s)\\
+    Maximum depth & $d_{max}$ & 0.06 m\\
+    Force filter time constant & $\tau_f$ & 0.02 s\\
+    Engage / release thresholds & $\eta_{on},\ \eta_{off}$ & 0.5,\ 0.1\\
+    Release delay & $T_{rel}$ & 0.3 s\\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+  \centering
+  \caption{Whole-Body Controller Tasks, Gains, and Weights}
+  \label{tab:wbc_tasks}
+  \begin{tabular}{llllll}
+    \toprule
+    Task & $\J_i$ & Error $\bm{e}$ & $K_p$ & $K_d$ & $w_i$\\
+    \midrule
+    Swing position & $\J_{\text{sw}}^{\text{lin}}$ & $\p_{\text{sw}}^{\text{des}}-\p_{\text{sw}}$ & 900 & 30 & 200\\
+    Swing orientation & $\J_{\text{sw}}^{\text{ang}}$ & $\Log(\Rot^{\text{des}}\Rot^\top)$ & 100 & 20 & 1\\
+    Stance orientation & $\J_{\text{st}}^{\text{ang}}$ & $\Log(\Rot^{\text{des}}\Rot^\top)$ & 100 & 20 & 100\\
+    Torso orientation & $\J_{\text{torso}}^{\text{ang}}$ & $\Log(\Rot^{\text{des}}\Rot^\top)$ & 100 & 20 & 0.5\\
+    CoM height & $\J_{G,z}$ & $z_H-z_G$ & 100 & 20 & 2\\
+    Hand position ($\times 2$) & $\J_h^{\text{lin}}$ & $\p_h^{\text{des}}-\p_h$ & 400 & 40 & 1 (0 if no ref.)\\
+    Arm posture & $S_{\text{arm}}$ & $\q_{\text{arm}}^{\text{ref}}-\q_{\text{arm}}$ & 100 & 20 & 0.5\\
+    Regularization & $\I$ & $\zero$ & -- & -- & 0.01\\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\end{document}

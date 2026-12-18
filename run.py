@@ -19,9 +19,13 @@ from debug_viz import DebugVisualizer
 from logger import Logger
 
 class WalkingController:
-    def __init__(self, model, data, dt, mpc, wbc, swing_planner, torso_yaw_planner):
+    def __init__(self, model, data, dt, mpc, wbc, swing_planner, torso_yaw_planner, alip_augment=True):
         self.pin_model = model
-        self.pin_data = data 
+        self.pin_data = data
+
+        # ALIP augmentation: give the ALIP-MPC the planned push torque about the stance foot (tau_ext).
+        # False -> regular ALIP-MPC (plans as if there were no push; the WBC still pushes).
+        self.alip_augment = alip_augment
 
         self.feet = ["right_foot", "left_foot"]
         self.stance_foot = self.feet[1]
@@ -269,7 +273,7 @@ class WalkingController:
         '''Re-solve the MPC mid-step and move the swing foot's landing target.'''
         x = self.get_ALIP_state(q, dq)  # stance foot frame
         u_st = self.mpc.solve_mpc(x, self.cmd_lin_vel, self.stance_foot, t_elapsed=t_elapsed, verbose=False,
-                                  tau_ext=self.get_push_torque())  # planned hand-force torque
+                                  tau_ext=self.get_push_torque() if self.alip_augment else None)  # planned hand-force torque
         u = self.R_stance_yaw @ np.array([u_st[0], u_st[1], 0.0])  # -> world frame
         self.final_swing_target = self.get_foot_pos(self.stance_foot) + u
         self.final_swing_target[2] = 0.05
@@ -304,7 +308,7 @@ class WalkingController:
             x = self.get_ALIP_state(q, dq)
             # print("ALIP STATE: ", x)
             u_st = self.mpc.solve_mpc(x, self.cmd_lin_vel, self.stance_foot,
-                                      tau_ext=self.get_push_torque())  # stance foot frame, planned hand-force torque
+                                      tau_ext=self.get_push_torque() if self.alip_augment else None)  # stance foot frame, planned hand-force torque
             u = self.R_stance_yaw @ np.array([u_st[0], u_st[1], 0.0])          # -> world frame
             new_stance_pos = self.get_foot_pos(self.stance_foot)
             self.final_swing_target = new_stance_pos + u
@@ -366,8 +370,16 @@ class WalkingController:
         return tau
 
 
-def run():
-    env = BipedEnv(SCENE_PATH)
+def run(log_path="logs/run.npz", headless=False, record=True, duration=None, verbose=True, alip_augment=True):
+    '''
+    alip_augment: give the ALIP-MPC the planned push torque (False -> regular ALIP-MPC)
+    log_path: where the run log is saved (plot with: python plot_log.py <log_path>)
+    headless: no viewer, no debug drawing, no real-time pacing (batch runs, e.g. mass_study.py)
+    record:   save <log_path>_sagittal.mp4 and <log_path>_top_down.mp4
+    duration: stop after this much sim time (s); None -> until the viewer is closed
+    verbose:  print the push force status line every 0.1 s
+    '''
+    env = BipedEnv(SCENE_PATH, headless=headless)
     q, dq = env.reset()
     q, dq = env.set_joint_angles(ARM_SETPOINTS)  # start the arms at their setpoints (no initial swing)
 
@@ -387,7 +399,8 @@ def run():
     # Arm posture to hold: the arm entries of q_ref (= ARM_SETPOINTS, set above)
     wbc = WholeBodyController(pin_model, pin_data, tau_limits=env.tau_limits, q_ref=q)
 
-    controller = WalkingController(pin_model, pin_data, dt, mpc, wbc, swing, torso_yaw)
+    controller = WalkingController(pin_model, pin_data, dt, mpc, wbc, swing, torso_yaw, alip_augment=alip_augment)
+    print(f"ALIP-MPC: {'augmented with the push torque' if alip_augment else 'regular (no push torque)'}")
 
     # Pick the hand contacts once: both hands on the face opposite the push direction,
     # symmetric about the push line through the box center (box frame, so they move with it)
@@ -398,10 +411,10 @@ def run():
                                                    push_height=0.90, hand_spacing=0.5)
     controller.set_hand_contacts(pts, nrm)
 
-    viz = DebugVisualizer(env.viewer)
+    viz = None if headless else DebugVisualizer(env.viewer)
 
     logger = Logger()
-    LOG_PATH = "logs/run.npz"   # plot with: python plot_log.py logs/run.npz
+    LOG_PATH = log_path
     LOG_EVERY = 10              # log every N ticks (10 ms)
 
     # Box subgoal for the object impedance. w_des is logged only (the hands still push open loop).
@@ -410,13 +423,13 @@ def run():
     controller.box_subgoal = box_pos_subgoal
     controller.box_vel_subgoal = box_vel_subgoal
     
-    RECORD = True 
     # save logs/run_sagittal.mp4 and logs/run_top_down.mp4 (sim-time 30 fps)
-    if RECORD:
+    if record:
         env.start_recording(cameras=("sagittal", "top_down"), path_prefix=LOG_PATH[:-4], fps=30)
 
+    n_ticks = 200000 if duration is None else int(round(duration / dt))
     try:
-        for i in range(200000):
+        for i in range(n_ticks):
             q, dq = env.get_joint_state()
             pin.computeAllTerms(pin_model, pin_data, q, dq)
             pin.updateFramePlacements(pin_model, pin_data)
@@ -451,6 +464,7 @@ def run():
                     foot_force_right=f_foot["right_foot"],
                     foot_force_left=f_foot["left_foot"],
                     stance_is_left=float(controller.stance_foot == "left_foot"),
+                    tau=tau.copy(),                         # WBC joint torques (dof order, see plot_log.TAU_NAMES)
                     wbc_stance_force=lam[:3],               # planned stance force from the WBC QP
                     hand_force_right=f_hand["right_hand"],  # measured
                     hand_force_left=f_hand["left_hand"],
@@ -492,7 +506,7 @@ def run():
                 )
 
             # --- push force tracking: planned vs measured normal force per hand ---
-            if i % int(0.1 / dt) == 0:
+            if verbose and i % int(0.1 / dt) == 0:
                 box_pos, _, box_vel, _ = env.get_box_state()
                 p = controller.push
                 # gap from each hand site to the box surface along the outward normal (> 0: not touching)
@@ -513,6 +527,8 @@ def run():
                       f"  torso x={torso_x:.3f}  box x={box_pos[0]:.3f} vx={box_vel[0]:+.3f}"
                       f"  engaged r/l={int(p.engaged['right_hand'])}/{int(p.engaged['left_hand'])}")
 
+            if headless:
+                continue
             viz.draw(
                 env.mj_data,
                 None,                 # {"right_foot": id, "left_foot": id}
@@ -543,4 +559,15 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--log", default="logs/run.npz", help="run log path")
+    ap.add_argument("--headless", action="store_true", help="no viewer (plain python is fine)")
+    ap.add_argument("--no-record", action="store_true", help="don't save the mp4s")
+    ap.add_argument("--duration", type=float, default=None, help="sim time to run (s)")
+    ap.add_argument("--quiet", action="store_true", help="no per-0.1 s status line")
+    ap.add_argument("--no-augment", action="store_true",
+                    help="regular ALIP-MPC: don't give it the planned push torque")
+    args = ap.parse_args()
+    run(log_path=args.log, headless=args.headless, record=not args.no_record,
+        duration=args.duration, verbose=not args.quiet, alip_augment=not args.no_augment)

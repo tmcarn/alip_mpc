@@ -14,12 +14,13 @@ class BipedEnv:
         - Rendering (using MuJoCo's built-in viewer)
     '''
 
-    def __init__(self, xml_path: str):
+    def __init__(self, xml_path: str, headless: bool = False):
         self.mj_model = mujoco.MjModel.from_xml_path(xml_path)
         self.mj_data = mujoco.MjData(self.mj_model)
         self.dt = self.mj_model.opt.timestep  # control timestep
 
-        self.viewer = mujoco.viewer.launch_passive(self.mj_model, self.mj_data)
+        # headless: no viewer window (batch runs, e.g. mass_study.py; works with plain python)
+        self.viewer = None if headless else mujoco.viewer.launch_passive(self.mj_model, self.mj_data)
 
         self.foot_body = {
             "right_foot": mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "right_foot"),

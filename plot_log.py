@@ -16,6 +16,15 @@ import matplotlib.pyplot as plt
 # fixed categorical order: right = blue, left = orange, planned/reference = dashed
 C_RIGHT, C_LEFT, C_3 = "#2a78d6", "#eb6834", "#1baf7a"
 INK, GRID = "#52514e", "#e6e5e1"
+SERIES = (C_RIGHT, C_LEFT, C_3, "#8a5cd0", "#b8860b")   # per-joint lines within one limb panel
+
+# WBC torque vector order (actuated dofs of humanoid_3D.xml, as in env.robot_qvel_idx[6:])
+TAU_NAMES = [
+    "right_shoulder_yaw", "right_shoulder_roll", "right_shoulder_pitch", "right_elbow",
+    "left_shoulder_yaw", "left_shoulder_roll", "left_shoulder_pitch", "left_elbow",
+    "right_hip_yaw", "right_hip_roll", "right_hip_pitch", "right_knee", "right_ankle",
+    "left_hip_yaw", "left_hip_roll", "left_hip_pitch", "left_knee", "left_ankle",
+]
 
 plt.rcParams.update({
     "axes.edgecolor": INK, "axes.labelcolor": INK, "xtick.color": INK, "ytick.color": INK,
@@ -164,6 +173,28 @@ def main():
         ax.set_xlabel("time (s)")
         ax.legend(loc="upper right", ncol=3)
         figs["hand_force_split"] = fig
+
+    # --- 8. WBC joint torques per limb ---
+    if "tau" in d and d["tau"].shape[1] == len(TAU_NAMES):
+        tau = d["tau"]
+        limbs = (("Right leg", "right_", ("hip", "knee", "ankle")),
+                 ("Left leg", "left_", ("hip", "knee", "ankle")),
+                 ("Right arm", "right_", ("shoulder", "elbow")),
+                 ("Left arm", "left_", ("shoulder", "elbow")))
+        fig, axs = plt.subplots(2, 2, sharex=True, sharey=True, figsize=(10, 6.5))
+        fig.suptitle("WBC Joint Torques")
+        for ax, (title, side, parts) in zip(axs.flat, limbs):
+            stance_shading(ax, t, st)
+            idx = [i for i, n in enumerate(TAU_NAMES) if n.startswith(side) and n[len(side):].startswith(parts)]
+            for c, i in zip(SERIES, idx):
+                ax.plot(t, tau[:, i], color=c, lw=1.1, label=TAU_NAMES[i][len(side):])
+            ax.set_title(title, fontsize=9, color=INK)
+            ax.legend(loc="upper right", ncol=len(idx), fontsize=7)
+        for ax in axs[:, 0]:
+            ax.set_ylabel("torque (N·m)")
+        for ax in axs[1]:
+            ax.set_xlabel("time (s)")
+        figs["joint_torques"] = fig
 
     for fig in figs.values():
         fig.tight_layout()

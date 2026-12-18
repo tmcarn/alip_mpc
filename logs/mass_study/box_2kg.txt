@@ -1,0 +1,8 @@
+Warning - Only texture with files are supported
+Warning - Only texture with files are supported
+Warning - Only texture with files are supported
+Warning - Only texture with files are supported
+Warning - Only texture with files are supported
+Warning - Only texture with files are supported
+t=19.96  WBC QP infeasible — ending run
+saved log to logs/mass_study/box_2kg.npz
