@@ -18,14 +18,3 @@ env/
 # IDE
 .vscode/
 .idea/
-
-# MuJoCo / sim artifacts
-*.mp4
-*.png
-*.npz
-mjkey.txt
-
-# Logs / outputs
-*.log
-runs/
-outputs/
