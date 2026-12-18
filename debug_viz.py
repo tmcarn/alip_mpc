@@ -127,7 +127,7 @@ class DebugVisualizer:
     # ------------------------------------------------------------------ #
     def draw(self, mj_data, foot_body_ids, swing_target=None,
              footstep_plan=None, com=None, torso_body_id=None,
-             draw_world=True, box_goal=None, box_half_size=None):
+             draw_world=False, box_goal=None, box_half_size=None):
         """
         Clear and draw foot frames + optional swing/plan markers, world frame,
         and torso frame.

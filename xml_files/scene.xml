@@ -3,12 +3,29 @@
 
     <include file="box.xml"/>
 
+    <!-- Rendering quality (viewer and recorded video):
+         shadowsize: shadow map resolution (default 2048) -> sharper, less jagged shadows
+         offsamples: anti-aliasing samples for offscreen rendering, i.e. the recorded videos (default 4)
+         shadowclip: shadow map covers +/- this many metres around the scene centre; smaller = sharper -->
+    <visual>
+        <quality shadowsize="8192" offsamples="8"/>
+        <map shadowclip="6" znear="0.01"/>
+        <headlight ambient="0.25 0.25 0.25" diffuse="0.4 0.4 0.4" specular="0.1 0.1 0.1"/>
+    </visual>
+
+    <asset>
+        <!-- checkered floor: gives a sense of distance and speed in the video -->
+        <texture name="grid" type="2d" builtin="checker" width="512" height="512"
+            rgb1="0.32 0.32 0.32" rgb2="0.26 0.26 0.26" mark="edge" markrgb="0.4 0.4 0.4"/>
+        <material name="floor_mat" texture="grid" texrepeat="1 1" texuniform="true" reflectance="0.1"/>
+    </asset>
+
     <!-- humanoid_3D.xml has no ground/light of its own (the biped file does;
          if you switch back to it, this floor is redundant but harmless) -->
     <worldbody>
         <light name="sun" directional="true" dir="-1 -1 -2" castshadow="true"
             diffuse="1.2 1.2 1.2" specular="0.3 0.3 0.3" ambient="0.3 0.3 0.3"/>
-        <geom name="floor" type="plane" size="50 50 0.1" rgba="0.3 0.3 0.3 1"/>
+        <geom name="floor" type="plane" size="50 50 0.1" material="floor_mat"/>
 
         <!-- Fixed world cameras, centered at x = 1.3 (between the robot start and the box goal). -->
         <!-- sagittal: from the -y side looking along +y (image: x right, z up) -->

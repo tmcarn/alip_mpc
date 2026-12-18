@@ -516,11 +516,11 @@ def run():
             viz.draw(
                 env.mj_data,
                 None,                 # {"right_foot": id, "left_foot": id}
-                swing_target=None, # yellow sphere (the current swing foot tracking target)
-                footstep_plan=controller.final_swing_target, # magenta sphere (the MPC landing spot)
-                com=controller.com_pos,
-                torso_body_id=env.torso,
-                draw_world=True,
+                #swing_target=None, # yellow sphere (the current swing foot tracking target)
+                #footstep_plan=controller.final_swing_target, # magenta sphere (the MPC landing spot)
+                #com=controller.com_pos,
+                # torso_body_id=env.torso,
+                # draw_world=True,
                 box_goal=box_pos_subgoal,   # translucent green ghost of the box at its target pose
                 box_half_size=BOX_DIM / 2,
             )

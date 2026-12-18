@@ -157,18 +157,20 @@ class BipedEnv:
 
     # --- offscreen video recording from named MJCF cameras ---
     def start_recording(self, cameras=("sagittal", "top_down"), path_prefix="logs/run",
-                        fps=30, width=1280, height=720):
+                        fps=30, width=1920, height=1080, quality=9):
         '''
         Record each camera to <path_prefix>_<camera>.mp4 (one file per camera), at `fps` in SIM time,
         so the video lines up with the logged data. Call record_frame() every sim step and
         stop_recording() at the end. Size must fit <visual><global offwidth/offheight> (1980x1080).
+        quality: ffmpeg video quality, 0-10 (imageio default 5; higher = less compression, bigger file).
         '''
         import os
         import imageio
         os.makedirs(os.path.dirname(path_prefix) or ".", exist_ok=True)
         self._renderer = mujoco.Renderer(self.mj_model, height, width)
         self._rec_cams = {c: self.mj_model.camera(c).id for c in cameras}
-        self._writers = {c: imageio.get_writer(f"{path_prefix}_{c}.mp4", fps=fps, macro_block_size=1)
+        self._writers = {c: imageio.get_writer(f"{path_prefix}_{c}.mp4", fps=fps, macro_block_size=1,
+                                                quality=quality)
                          for c in cameras}
         self._rec_paths = [f"{path_prefix}_{c}.mp4" for c in cameras]
         self._frame_dt = 1.0 / fps
